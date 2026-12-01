@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+data/
+logs/
+debug/
+user_data/
+config.yaml
+*.db
+nohup.out
+.DS_Store
+# 本地依赖 / 临时目录（非仓库内容）
+pylibs/
+wheels/
+tmp/
+debug_*/
+user_data_*/
+ms-playwright/
