@@ -103,6 +103,12 @@ compose 里已经把 `shm_size` 设成 1GB，Chromium 用默认 64MB 会崩。
 **1Panel 部署**（编排 / 创建容器 / 计划任务三种方式）见
 [`docs/deploy-1panel.md`](docs/deploy-1panel.md)。
 
+> 用 1Panel「编排」时必须在代码目录建 `.env` 写 `FLIGHT_MONITOR_DIR=/opt/flight-monitor`，
+> 否则 1Panel 会在自己的编排目录里找 Dockerfile，报
+> `failed to read dockerfile: open Dockerfile: no such file or directory`。
+> 拉 `python:3.12-slim` 报 `context deadline exceeded` 是 Docker Hub 连不上，
+> 配镜像加速或在 `.env` 里换 `BASE_IMAGE`，详见部署文档。
+
 ## 命令行参数
 
 ```

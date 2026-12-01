@@ -66,9 +66,30 @@ notifier:
 
 ## 方式一：1Panel「编排」启动（推荐，长期常驻）
 
+### 先建 `.env`（这一步不做，一定会报 `open Dockerfile: no such file or directory`）
+
+1Panel 的「编排」并不是在你 clone 的目录里执行 compose，而是把内容复制到它自己的
+编排目录（常见为 `/opt/1panel/docker/compose/<编排名称>/`，不同版本可能略有差异）下运行。
+所以 compose 里的 `.` 指的是**那个目录**，不是 `/opt/flight-monitor`，
+于是构建时找不到 Dockerfile、挂载也会指到空目录。必须用 `.env` 显式指定代码目录：
+
+```bash
+cd /opt/flight-monitor
+cat > .env <<'EOF'
+FLIGHT_MONITOR_DIR=/opt/flight-monitor
+PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
+EOF
+```
+
+`.env` 的内容会作为变量参与 compose 解析，`docker-compose.yml` 里所有
+`context` / `volumes` 都写成 `${FLIGHT_MONITOR_DIR:-.}/...`，两种用法都能兼容：
+本地直接 `docker compose up` 时变量为空就用当前目录，1Panel 里则由 `.env` 提供绝对路径。
+
+### 再创建编排
+
 1Panel → 容器 → 编排 → 创建编排：
 
-- **名称**：`flight-monitor`
+- **名称**：`flight-monitor`（要和 `.env` 里的路径对得上，但路径本身是手填的绝对值，不受名称影响）
 - **路径**：`/opt/flight-monitor`
 - **内容**：粘贴仓库里的 `docker-compose.yml`（就是下面这份）
 
@@ -76,19 +97,21 @@ notifier:
 services:
   flight-monitor:
     build:
-      context: .
+      context: ${FLIGHT_MONITOR_DIR:-.}
       args:
         PLAYWRIGHT_DOWNLOAD_HOST: ${PLAYWRIGHT_DOWNLOAD_HOST:-}
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
     image: flight-monitor:latest
     container_name: flight-monitor
     restart: unless-stopped
     environment:
       TZ: Asia/Shanghai
     volumes:
-      - ./config.yaml:/app/config.yaml:ro
-      - ./data:/app/data
-      - ./logs:/app/logs
-      - ./user_data:/app/user_data
+      - ${FLIGHT_MONITOR_DIR:-.}/config.yaml:/app/config.yaml:ro
+      - ${FLIGHT_MONITOR_DIR:-.}/data:/app/data
+      - ${FLIGHT_MONITOR_DIR:-.}/logs:/app/logs
+      - ${FLIGHT_MONITOR_DIR:-.}/user_data:/app/user_data
     shm_size: "1gb"
     logging:
       driver: json-file
@@ -99,14 +122,8 @@ services:
 
 保存后点「启动」，1Panel 会 `docker compose up -d --build` 帮你建镜像并拉起。
 
-国内构建时 Chromium 大概率拉不下来（`cdn.playwright.dev` 超时）。在同目录建一个 `.env`：
-
-```bash
-PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
-```
-
-compose 会把这个值当构建参数传给 `Dockerfile`。`/opt/flight-monitor/.env`
-记得别提交（`.gitignore` 里没有它，别 `git add .` 就行了）。
+> `.env` 里没写 `FLIGHT_MONITOR_DIR` 时，`${FLIGHT_MONITOR_DIR:-.}` 退化成 `.`，
+> 就又回到了“在 1Panel 目录里找 Dockerfile”的错误——所以这一项**必须写**。
 
 ## 方式二：1Panel「容器」手动创建
 
@@ -175,13 +192,23 @@ docker exec -it flight-monitor python main.py --once
 - **`shm_size` 别省**。Chromium 默认 64MB 共享内存会随机崩，给到 1GB。
   用「创建容器」方式时容易漏掉这一项，日志里表现为浏览器启动后立刻退出。
 - **时区**。`TZ=Asia/Shanghai`，否则 `schedule.times` 的 09:00 会按 UTC 算。
-- **国内拉镜像慢**。1Panel → 容器 → 配置 → 镜像加速，填个国内代理；
-  1Panel 面板本身也提供「镜像加速」开关。
-- **构建会卡两次下载**，都是国内网络问题，实测都遇到过：
-  1. `pip install` 慢 → 给 pip 加国内源（1Panel 终端里 `pip config set global.index-url
-     https://pypi.tuna.tsinghua.edu.cn/simple`，或者 Dockerfile 里加 `-i` 参数）。
-  2. `playwright install` 报 `ENOTFOUND cdn.playwright.dev` → 用上面的
-     `PLAYWRIGHT_DOWNLOAD_HOST` 换成 npmmirror。
+- **`context deadline exceeded` 拉不到 `registry-1.docker.io`**。这是 Docker Hub
+  直连超时，和代码无关。有两种解法：
+  1. **配镜像加速（推荐先做这个）**：1Panel → 容器 → 配置 → 镜像加速，
+     填一个可用地址。注意 2024 年后很多公共加速器已关停，填完先用
+     `docker pull python:3.12-slim` 单独试一下能不能拉，别直接去构建。
+  2. **换基础镜像源**：`.env` 里加一行，Dockerfile 的 `ARG BASE_IMAGE` 会生效：
+     ```bash
+     BASE_IMAGE=docker.m.daocloud.io/library/python:3.12-slim
+     ```
+     或 `docker.1ms.run/library/python:3.12-slim` 等可用镜像站。
+  这条报错发生在 `#1 load local bake definitions` 之后、`load build definition`
+  之前，说明构建还没真正开始——**先解决拉基础镜像，再谈 Dockerfile 的问题**。
+- **`failed to read dockerfile: open Dockerfile: no such file or directory`**。
+  典型的 1Panel 编排路径问题，不是 Dockerfile 缺失。原因见「方式一」开头：
+  编排在 `/opt/1panel/docker/compose/<名称>/` 下执行，`.` 不是你的代码目录。
+  在 `/opt/flight-monitor/.env` 写 `FLIGHT_MONITOR_DIR=/opt/flight-monitor` 即可。
+  想确认代码目录确实有 Dockerfile：`ls -l /opt/flight-monitor/Dockerfile`。
 - **`libatomic.so.1` 找不到**。`python:3.12-slim` 没有这个库，Playwright 自带的
   node 驱动会直接起不来，报
   `node: error while loading shared libraries: libatomic.so.1`。

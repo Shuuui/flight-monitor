@@ -3,13 +3,21 @@
 # 基于 python:3.12-slim + Playwright 自带 Chromium 依赖。
 # 去哪儿/同程/携程都靠浏览器跑风控 JS，所以镜像里必须装 Chromium，
 # 装的时候带上 --with-deps 把系统库一起装了（slim 镜像默认没有）。
-FROM python:3.12-slim
+# 基础镜像可替换：国内直连 registry-1.docker.io 常常 context deadline exceeded，
+# 可以换镜像站，例如：
+#   docker build --build-arg BASE_IMAGE=docker.m.daocloud.io/library/python:3.12-slim .
+ARG BASE_IMAGE=python:3.12-slim
+FROM ${BASE_IMAGE}
 
 # 国内网络拉 Chromium 慢或失败时，构建时加：
 #   docker build --build-arg PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright -t flight-monitor .
 # 留空则用 Playwright 官方源 cdn.playwright.dev
 ARG PLAYWRIGHT_DOWNLOAD_HOST=""
 ENV PLAYWRIGHT_DOWNLOAD_HOST=${PLAYWRIGHT_DOWNLOAD_HOST}
+
+# 同理，国内 pip 直连 pypi.org 也慢，可换清华源：
+#   docker build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple .
+ARG PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"
 
 ENV TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1 \
@@ -24,7 +32,7 @@ COPY requirements.txt ./
 # "node: error while loading shared libraries: libatomic.so.1"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libatomic1 ca-certificates \
-    && pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir -i "${PIP_INDEX_URL}" -r requirements.txt \
     && python -m playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 

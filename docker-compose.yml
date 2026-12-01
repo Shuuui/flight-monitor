@@ -1,25 +1,38 @@
 # 默认单次执行模式（跑完一轮抓价+汇总推送即退出），推荐用 crontab / 1Panel 计划任务触发：
 #   0 9,21 * * * cd /opt/flight-monitor && docker compose run --rm flight-monitor
 # 如需常驻模式，可加 command: ["python", "main.py", "--daemon"] 并改 restart: unless-stopped。
+#
+# ⚠️ 用 1Panel「编排」时，compose 文件会被复制到 /opt/1panel/docker/compose/<名称>/ 下执行，
+#    那里的 "." 不是你的代码目录，必须建 .env 指定代码目录（见 docs/deploy-1panel.md）：
+#   FLIGHT_MONITOR_DIR=/opt/flight-monitor
 services:
   flight-monitor:
     build:
-      context: .
+      # 注意：1Panel「编排」会把 compose 文件放到它自己的目录
+      # （/opt/1panel/docker/compose/<名称>/）下执行，此时 "." 指的是那个目录，
+      # 而不是你 clone 的代码目录，于是就会报
+      #   failed to read dockerfile: open Dockerfile: no such file or directory
+      # 所以这里用 FLIGHT_MONITOR_DIR 指定代码目录，在同目录 .env 里写：
+      #   FLIGHT_MONITOR_DIR=/opt/flight-monitor
+      context: ${FLIGHT_MONITOR_DIR:-.}
       # 国内拉 Chromium 慢/失败时，在同目录建 .env 写：
       #   PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
       args:
         PLAYWRIGHT_DOWNLOAD_HOST: ${PLAYWRIGHT_DOWNLOAD_HOST:-}
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
     image: flight-monitor:latest
     container_name: flight-monitor
     restart: "no"
     environment:
       TZ: Asia/Shanghai
     volumes:
-      # 配置、数据库、日志、浏览器会话都落在宿主目录，容器重建不丢
-      - ./config.yaml:/app/config.yaml:ro
-      - ./data:/app/data
-      - ./logs:/app/logs
-      - ./user_data:/app/user_data
+      # 配置、数据库、日志、浏览器会话都落在宿主目录，容器重建不丢。
+      # 同样必须用绝对路径前缀，否则 1Panel 编排的相对路径会落到它自己的 compose 目录里。
+      - ${FLIGHT_MONITOR_DIR:-.}/config.yaml:/app/config.yaml:ro
+      - ${FLIGHT_MONITOR_DIR:-.}/data:/app/data
+      - ${FLIGHT_MONITOR_DIR:-.}/logs:/app/logs
+      - ${FLIGHT_MONITOR_DIR:-.}/user_data:/app/user_data
     # Chromium 需要足够的共享内存，默认 64MB 会崩
     shm_size: "1gb"
     # 让容器内 Chromium 能正常起（1Panel/Docker 默认的 seccomp 一般够用，

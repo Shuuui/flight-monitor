@@ -7,6 +7,7 @@ logs/
 debug/
 user_data/
 config.yaml
+.env
 *.db
 nohup.out
 .DS_Store
