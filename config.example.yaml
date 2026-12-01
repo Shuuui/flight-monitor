@@ -35,7 +35,8 @@ platforms:
   - qunar
   - tongcheng
 
-# 调度配置（两种模式二选一，配置了 times 时以 times 为准）
+# 调度配置（默认单次执行模式通过 crontab 定时跑 `python main.py`，可忽略此段；
+# 仅在显式加 `--daemon` 常驻运行时生效）
 schedule:
   # 模式一：每天在固定时间点各抓一次并推送（推荐，最省请求、最不容易触发风控）
   times:

@@ -1,11 +1,12 @@
 """机票价格监控 主入口
 
-用法:
-    python3 main.py                # 按 config.yaml 配置启动定时监控
-    python3 main.py --once         # 立即跑一次后退出
+默认采用单次执行模式（跑完一轮抓取并合并汇总推送后即退出），适合配合 crontab / 计划任务触发：
+    python3 main.py                # 立即跑一轮后退出（推荐用 crontab 定时调用）
     python3 main.py -c other.yaml  # 指定配置文件
+    python3 main.py --daemon       # 可选：启用内置定时调度常驻运行
 
-（如果你的环境里命令叫 python，把上面的 python3 换成 python 即可）
+crontab 示例（每天 09:00 和 21:00 各跑一轮）：
+    0 9,21 * * * cd /path/to/flight-monitor && /path/to/.venv/bin/python main.py >> logs/cron.log 2>&1
 """
 import argparse
 import sys
@@ -20,7 +21,6 @@ from core.logger import setup_logger
 from core.models import Route
 from core.storage import PriceStorage
 from core.alerter import Alerter
-from core.scheduler import run_scheduler, parse_times
 from core.notifier import build_notifier
 from crawlers import REGISTRY
 
@@ -95,6 +95,7 @@ def make_job(cfg: dict, logger, storage: PriceStorage, alerter: Alerter):
 
     def job():
         logger.info("===== 开始一轮抓取 =====")
+        round_results = []
         for route in routes:
             active_dates, expired_dates = filter_active_dates(route.dates)
             if expired_dates:
@@ -112,7 +113,10 @@ def make_job(cfg: dict, logger, storage: PriceStorage, alerter: Alerter):
                 )
                 storage.save_many(prices)
                 all_prices.extend(prices)
-            alerter.check_and_alert(route, all_prices)
+            round_results.append((route, all_prices))
+        if round_results:
+            # 整轮所有航线、所有日期的达标结果合并为一条汇总推送
+            alerter.check_round(round_results)
         if retention_days > 0:
             deleted = storage.cleanup_old_records(retention_days)
             if deleted:
@@ -124,11 +128,14 @@ def make_job(cfg: dict, logger, storage: PriceStorage, alerter: Alerter):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="机票价格监控工具")
+    ap = argparse.ArgumentParser(description="机票价格监控工具（默认单次执行，配合 crontab 使用）")
     ap.add_argument("-c", "--config", default="config.yaml", help="配置文件路径")
-    ap.add_argument("--once", action="store_true", help="只运行一次后退出")
+    ap.add_argument("--once", action="store_true",
+                    help="单次运行后退出（已是默认行为，保留兼容）")
+    ap.add_argument("--daemon", action="store_true",
+                    help="常驻模式：使用内置 APScheduler 按 config.yaml 的 schedule 配置定时运行")
     ap.add_argument("--login", metavar="PLATFORM",
-                    help="登录指定平台(ctrip/fliggy/tongcheng)，弹出可见浏览器，登录完成后回车保存会话")
+                    help="登录指定平台(ctrip/fliggy/tongcheng/qunar)，弹出可见浏览器，登录完成后回车保存会话")
     args = ap.parse_args()
 
     cfg_path = Path(args.config)
@@ -169,9 +176,12 @@ def main():
 
     job = make_job(cfg, logger, storage, alerter)
 
-    if args.once:
+    # 默认单次执行模式（适合 crontab / 计划任务触发）
+    if not args.daemon or args.once:
         job()
         return
+
+    from core.scheduler import run_scheduler, parse_times
 
     sched_cfg = cfg.get("schedule", {})
     interval = int(sched_cfg.get("interval_minutes", 30))

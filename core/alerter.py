@@ -9,10 +9,22 @@
 """
 import logging
 import urllib.parse
-from dataclasses import replace
-from typing import Iterable, List, Optional
+from dataclasses import dataclass, replace
+from typing import Iterable, List, Optional, Tuple
 
 from .models import FlightPrice, Route
+
+
+@dataclass
+class AlertItem:
+    """单条待推送的「航线 + 日期」达标汇总项。"""
+    route: Route
+    date: str
+    route_key: str
+    flights: List[FlightPrice]
+    best: FlightPrice
+    last: Optional[float]
+    max_price: float
 
 # 同价时的平台优先顺序（越靠前越优先）
 PLATFORM_PRIORITY = ("fliggy", "tongcheng", "qunar", "ctrip", "tuniu")
@@ -173,9 +185,23 @@ class Alerter:
         return self.max_stops
 
     # ---------- 主入口 ----------
-    def check_and_alert(self, route: Route, prices: List[FlightPrice]):
+    def check_and_alert(self, route: Route, prices: List[FlightPrice]) -> bool:
+        """单航线入口：仍按单轮合并汇总逻辑一次推送。"""
+        return self.check_round([(route, prices)])
+
+    def check_round(self, route_prices: List[Tuple[Route, List[FlightPrice]]]) -> bool:
+        """整轮抓取汇总入口：收集所有航线、所有日期的达标项，合并成 1 条推送发出。"""
+        pending: List[AlertItem] = []
+        for route, prices in route_prices:
+            pending.extend(self.evaluate_route(route, prices))
+        if not pending:
+            return False
+        return self.push_round(pending)
+
+    def evaluate_route(self, route: Route, prices: List[FlightPrice]) -> List[AlertItem]:
+        """对单条航线执行去重、对比日志、条件筛选与去抖，返回需要纳入本轮汇总推送的条目。"""
         if not prices:
-            return
+            return []
         # 同一航班跨平台只留最低价
         merged = dedupe_cross_platform(prices)
         saved = len(prices) - len(merged)
@@ -191,8 +217,8 @@ class Alerter:
         if not passed:
             self.logger.info("[筛选] %s->%s 没有航班同时满足价格/时长条件",
                              route.from_name, route.to_name)
-            return
-        self._push_if_worthy(route, passed, max_price)
+            return []
+        return self._collect_worthy(route, passed, max_price)
 
     # ---------- 筛选 ----------
     def _filter(self, route: Route, prices: List[FlightPrice],
@@ -253,9 +279,9 @@ class Alerter:
             cheapest_p.price, cheapest_p.platform,
         )
 
-    # ---------- 去抖 + 推送 ----------
-    def _push_if_worthy(self, route: Route, passed: List[FlightPrice],
-                        max_price: float):
+    # ---------- 去抖 + 单轮汇总推送 ----------
+    def _collect_worthy(self, route: Route, passed: List[FlightPrice],
+                        max_price: float) -> List[AlertItem]:
         # 去抖状态按航线+日期记录"上次推送时的最低价"
         best_by_date = {}
         for p in passed:
@@ -263,6 +289,7 @@ class Alerter:
             if cur is None or p.price < cur.price:
                 best_by_date[p.depart_date] = p
 
+        items: List[AlertItem] = []
         for date, bp in sorted(best_by_date.items()):
             route_key = f"{route.from_code}-{route.to_code}-{date}"
             flights = [p for p in passed if p.depart_date == date]
@@ -275,18 +302,38 @@ class Alerter:
                 route.from_name, route.to_name, date, len(flights),
                 bp.price, max_price,
                 f"{last:.0f}" if last else "-",
-                "推送" if should_push else f"跳过({reason})",
+                "纳入汇总推送" if should_push else f"跳过({reason})",
             )
 
-            if should_push and self.notifier:
-                ok = self._push(route, date, flights, bp, last, max_price)
-                if ok and self.storage:
-                    self.storage.set_alert_state(route_key, bp.price)
+            if should_push:
+                items.append(AlertItem(
+                    route=route,
+                    date=date,
+                    route_key=route_key,
+                    flights=flights,
+                    best=bp,
+                    last=last,
+                    max_price=max_price,
+                ))
+        return items
+
+    def push_round(self, items: List[AlertItem]) -> bool:
+        """将本轮所有达标项合并为 1 条推送，成功后统一更新各条目的去抖状态。"""
+        if not items or not self.notifier:
+            return False
+        title, desp = self._build_summary_message(items)
+        ok = self.notifier.send(title, desp)
+        if ok and self.storage:
+            for item in items:
+                self.storage.set_alert_state(item.route_key, item.best.price)
+        return ok
 
     def _should_push(self, cur: float, last: Optional[float]):
         if last is None:
             return True, "首次"
         diff = cur - last
+        if diff == 0 and self.push_drop_min <= 0:
+            return True, "持平"
         if diff <= -self.push_drop_min:
             return True, f"降¥{-diff:.0f}"
         if diff >= self.push_rise_min:
@@ -294,23 +341,20 @@ class Alerter:
         return False, f"波动¥{diff:+.0f}(<阈值)"
 
     # ---------- 消息体 ----------
-    def _push(self, route: Route, date: str, flights: List[FlightPrice],
-              best: FlightPrice, last: Optional[float], max_price: float) -> bool:
-        emoji = "✈️"
-        diff_txt = ""
-        if last is not None:
-            diff = best.price - last
-            if diff <= 0:
-                emoji = "📉"
-                diff_txt = f"（较上次降 ¥{-diff:.0f}）"
-            else:
-                emoji = "📈"
-                diff_txt = f"（较上次涨 ¥{diff:.0f}）"
+    @staticmethod
+    def _diff_badge(cur: float, last: Optional[float]) -> Tuple[str, str]:
+        if last is None:
+            return "✈️", ""
+        diff = cur - last
+        if diff < 0:
+            return "📉", f"（较上次降 ¥{-diff:.0f}）"
+        if diff > 0:
+            return "📈", f"（较上次涨 ¥{diff:.0f}）"
+        return "✈️", "（与上次持平）"
 
-        title = (f"{emoji} {route.from_name}→{route.to_name} {date} "
-                 f"¥{best.price:.0f} 起 · {len(flights)} 个航班达标{diff_txt}")
-
-        conds = [f"价格 < ¥{max_price:.0f}" if max_price else "价格不限"]
+    def _format_item_section(self, item: AlertItem, heading: Optional[str] = None) -> str:
+        route = item.route
+        conds = [f"价格 < ¥{item.max_price:.0f}" if item.max_price else "价格不限"]
         max_dur = self._effective_max_duration(route)
         max_stops = self._effective_max_stops(route)
         if max_dur:
@@ -318,19 +362,23 @@ class Alerter:
         if max_stops >= 0:
             conds.append("直飞" if max_stops == 0 else f"经停 ≤ {max_stops} 次")
 
-        desp = (
-            f"## 机票低价提醒\n\n"
+        lines = []
+        if heading:
+            lines.append(heading)
+            lines.append("")
+        lines.append(
             f"- **航线**：{route.from_name}（{route.from_code}） → "
-            f"{route.to_name}（{route.to_code}）\n"
-            f"- **日期**：{date}\n"
-            f"- **筛选条件**：{'；'.join(conds)}\n"
-            f"- **达标航班**：{len(flights)} 个\n"
+            f"{route.to_name}（{route.to_code}）"
         )
-        if last is not None:
-            desp += f"- **上次推送价**：¥{last:.0f}\n"
-        desp += "\n"
+        lines.append(f"- **日期**：{item.date}")
+        lines.append(f"- **筛选条件**：{'；'.join(conds)}")
+        lines.append(f"- **达标航班**：{len(item.flights)} 个")
+        if item.last is not None:
+            _, diff_txt = self._diff_badge(item.best.price, item.last)
+            lines.append(f"- **上次推送价**：¥{item.last:.0f}{diff_txt}")
+        lines.append("")
 
-        for i, p in enumerate(flights, 1):
+        for i, p in enumerate(item.flights, 1):
             parts = [f"¥{p.price:.0f}"]
             if p.airline or p.flight_no:
                 parts.append(f"{p.airline}{p.flight_no}".strip())
@@ -340,11 +388,63 @@ class Alerter:
                 parts.append(self._fmt_duration(p.duration_minutes))
             parts.append("直飞" if p.stops == 0 else f"经停{p.stops}次")
             parts.append(PLATFORM_NAMES.get(p.platform, p.platform))
-            desp += f"{i}. " + " · ".join(parts) + "\n"
+            lines.append(f"{i}. " + " · ".join(parts))
 
-        view_url = self._build_view_url(route, date, best.platform)
-        desp += f"\n[👉 在 {PLATFORM_NAMES.get(best.platform, best.platform)} 查看详情]({view_url})\n"
-        return self.notifier.send(title, desp)
+        view_url = self._build_view_url(route, item.date, item.best.platform)
+        plat_name = PLATFORM_NAMES.get(item.best.platform, item.best.platform)
+        lines.append(f"\n[👉 在 {plat_name} 查看详情]({view_url})")
+        return "\n".join(lines) + "\n"
+
+    def _build_summary_message(self, items: List[AlertItem]) -> Tuple[str, str]:
+        if len(items) == 1:
+            it = items[0]
+            emoji, diff_txt = self._diff_badge(it.best.price, it.last)
+            title = (
+                f"{emoji} {it.route.from_name}→{it.route.to_name} {it.date} "
+                f"¥{it.best.price:.0f} 起 · {len(it.flights)} 班{diff_txt}"
+            )
+            desp = "## 机票低价提醒\n\n" + self._format_item_section(it)
+            return title, desp
+
+        # 多条航线/日期合并为一条汇总消息
+        min_price = min(it.best.price for it in items)
+        total_flights = sum(len(it.flights) for it in items)
+        diffs = [it.best.price - it.last for it in items if it.last is not None]
+        if any(d < 0 for d in diffs):
+            emoji = "📉"
+        elif diffs and all(d > 0 for d in diffs):
+            emoji = "📈"
+        else:
+            emoji = "✈️"
+
+        unique_routes = {(it.route.from_code, it.route.to_code) for it in items}
+        if len(unique_routes) == 1:
+            r0 = items[0].route
+            title = (
+                f"{emoji} {r0.from_name}→{r0.to_name} {len(items)}天达标 · "
+                f"最低 ¥{min_price:.0f} 起"
+            )
+        else:
+            title = (
+                f"{emoji} 机票低价汇总 · {len(items)}项达标 · "
+                f"最低 ¥{min_price:.0f} 起（共{total_flights}班）"
+            )
+
+        overview = ["## 机票低价汇总提醒\n"]
+        for it in items:
+            _, diff_txt = self._diff_badge(it.best.price, it.last)
+            overview.append(
+                f"- **{it.route.from_name}→{it.route.to_name} {it.date}**："
+                f"最低 ¥{it.best.price:.0f}（{len(it.flights)} 班达标）{diff_txt}"
+            )
+
+        sections = []
+        for idx, it in enumerate(items, 1):
+            heading = f"### {idx}. {it.route.from_name}→{it.route.to_name} · {it.date}"
+            sections.append(self._format_item_section(it, heading=heading))
+
+        desp = "\n".join(overview) + "\n\n---\n\n" + "\n---\n\n".join(sections)
+        return title, desp
 
     @staticmethod
     def _day_suffix(p) -> str:

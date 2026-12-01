@@ -6,12 +6,14 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 
+from unittest.mock import MagicMock, patch
+
 from core.alerter import Alerter, dedupe_cross_platform
 from core.cities import resolve_city_name
 from core.models import FlightPrice, Route, duration_from_times, parse_duration, resolve_duration
 from core.scheduler import build_scheduler, parse_times
 from core.storage import PriceStorage
-from main import build_routes, filter_active_dates
+from main import build_routes, filter_active_dates, make_job
 
 
 class TestModelsAndCities(unittest.TestCase):
@@ -125,6 +127,73 @@ class TestAlerter(unittest.TestCase):
         self.assertFalse(alerter._should_push(540, 500)[0])
         self.assertTrue(alerter._should_push(550, 500)[0])
 
+        # push_drop_min=0 且持平时应返回“持平”而不是“降¥-0”
+        alerter0 = Alerter(self.logger, push_drop_min=0, push_rise_min=0)
+        ok, reason = alerter0._should_push(500, 500)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "持平")
+
+    def test_check_round_merges_multiple_routes_and_dates_into_single_push(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st = PriceStorage(os.path.join(tmp, "prices.db"))
+            notifier = MagicMock()
+            notifier.send.return_value = True
+            alerter = Alerter(self.logger, notifier=notifier, storage=st,
+                              max_price=700, push_drop_min=30, push_rise_min=50)
+
+            r_go = Route("SZX", "深圳", "KMG", "昆明", ["2026-09-25", "2026-09-26"])
+            r_back = Route("KMG", "昆明", "SZX", "深圳", ["2026-10-07"])
+            go_prices = [
+                FlightPrice("fliggy", "SZX", "KMG", "2026-09-25", 480, airline="深航", flight_no="ZH1001",
+                            depart_time="08:00", arrive_time="10:30", duration_minutes=150),
+                FlightPrice("qunar", "SZX", "KMG", "2026-09-26", 520, airline="南航", flight_no="CZ2002",
+                            depart_time="09:00", arrive_time="11:20", duration_minutes=140),
+            ]
+            back_prices = [
+                FlightPrice("tongcheng", "KMG", "SZX", "2026-10-07", 560, airline="东航", flight_no="MU3003",
+                            depart_time="18:00", arrive_time="20:30", duration_minutes=150),
+            ]
+
+            ok = alerter.check_round([(r_go, go_prices), (r_back, back_prices)])
+            self.assertTrue(ok)
+            # 2 条航线共 3 个日期，整轮只发 1 次汇总推送
+            self.assertEqual(notifier.send.call_count, 1)
+            title, desp = notifier.send.call_args[0]
+            self.assertIn("3项达标", title)
+            self.assertIn("¥480", title)
+            self.assertIn("2026-09-25", desp)
+            self.assertIn("2026-09-26", desp)
+            self.assertIn("2026-10-07", desp)
+
+            # 3 个 route_key 的去抖状态都应已更新
+            self.assertEqual(st.get_alert_state("SZX-KMG-2026-09-25"), 480.0)
+            self.assertEqual(st.get_alert_state("SZX-KMG-2026-09-26"), 520.0)
+            self.assertEqual(st.get_alert_state("KMG-SZX-2026-10-07"), 560.0)
+
+            # 第二轮仅返程降了 40 元，去程未变：只汇总推送返程这 1 项
+            notifier.send.reset_mock()
+            back_prices_drop = [
+                FlightPrice("tongcheng", "KMG", "SZX", "2026-10-07", 520, airline="东航", flight_no="MU3003",
+                            depart_time="18:00", arrive_time="20:30", duration_minutes=150),
+            ]
+            alerter.check_round([(r_go, go_prices), (r_back, back_prices_drop)])
+            self.assertEqual(notifier.send.call_count, 1)
+            title2, desp2 = notifier.send.call_args[0]
+            self.assertIn("昆明→深圳", title2)
+            self.assertIn("较上次降 ¥40", title2)
+            self.assertNotIn("2026-09-25", desp2)
+
+    def test_check_round_does_not_update_state_on_send_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st = PriceStorage(os.path.join(tmp, "prices.db"))
+            notifier = MagicMock()
+            notifier.send.return_value = False
+            alerter = Alerter(self.logger, notifier=notifier, storage=st, max_price=700)
+            r = Route("SZX", "深圳", "KMG", "昆明", ["2026-09-25"])
+            p = [FlightPrice("fliggy", "SZX", "KMG", "2026-09-25", 480, flight_no="ZH1", depart_time="08:00", duration_minutes=150)]
+            self.assertFalse(alerter.check_round([(r, p)]))
+            self.assertIsNone(st.get_alert_state("SZX-KMG-2026-09-25"))
+
 
 class TestStorage(unittest.TestCase):
     def test_batch_save_wal_and_cleanup(self):
@@ -202,6 +271,36 @@ class TestSchedulerAndMain(unittest.TestCase):
         active, expired = filter_active_dates(["2026-11-30", "2026-12-01", "2026-12-05"], today="2026-12-01")
         self.assertEqual(active, ["2026-12-01", "2026-12-05"])
         self.assertEqual(expired, ["2026-11-30"])
+
+    def test_make_job_calls_check_round_once_for_all_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st = PriceStorage(os.path.join(tmp, "prices.db"))
+            logger = logging.getLogger("test_job")
+            logger.addHandler(logging.NullHandler())
+            alerter = MagicMock()
+
+            class FakeCrawler:
+                def __init__(self, cfg, log):
+                    pass
+
+                def safe_fetch(self, fc, tc, dates, from_name="", to_name=""):
+                    return [FlightPrice("fake", fc, tc, d, 500.0, flight_no="CA1", depart_time="08:00", duration_minutes=120) for d in dates]
+
+            cfg = {
+                "platforms": ["fake"],
+                "routes": [
+                    {"from": "SZX", "to": "KMG", "dates": ["2099-09-25"]},
+                    {"from": "KMG", "to": "SZX", "dates": ["2099-10-07"]},
+                ],
+                "output": {"retention_days": 0},
+            }
+            with patch.dict("main.REGISTRY", {"fake": FakeCrawler}):
+                job = make_job(cfg, logger, st, alerter)
+                job()
+
+            self.assertEqual(alerter.check_round.call_count, 1)
+            round_results = alerter.check_round.call_args[0][0]
+            self.assertEqual(len(round_results), 2)
 
 
 if __name__ == "__main__":

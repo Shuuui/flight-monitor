@@ -1,6 +1,6 @@
-# 本地/服务器直接用 docker compose 起的参考文件。
-# 1Panel 里不用这个文件：1Panel 的「容器 → 创建容器」会用界面选镜像、
-# 填目录映射，等价于下面这些配置（对照着填即可）。
+# 默认单次执行模式（跑完一轮抓价+汇总推送即退出），推荐用 crontab / 1Panel 计划任务触发：
+#   0 9,21 * * * cd /opt/flight-monitor && docker compose run --rm flight-monitor
+# 如需常驻模式，可加 command: ["python", "main.py", "--daemon"] 并改 restart: unless-stopped。
 services:
   flight-monitor:
     build:
@@ -11,7 +11,7 @@ services:
         PLAYWRIGHT_DOWNLOAD_HOST: ${PLAYWRIGHT_DOWNLOAD_HOST:-}
     image: flight-monitor:latest
     container_name: flight-monitor
-    restart: unless-stopped
+    restart: "no"
     environment:
       TZ: Asia/Shanghai
     volumes:
