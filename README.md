@@ -1,102 +1,129 @@
-# ✈️ FlightRadar — 中国多平台机票价格监控
+# ✈️ flight-monitor — 中国多平台机票价格监控
 
 <div align="center">
 
-**自动监控携程 / 飞猪 / 去哪儿 / 同程，每天多轮比价，降价微信提醒。**
+**自动监控飞猪 / 去哪儿 / 同程，多日期比价，降价推送到微信。**
 
 [![GitHub Actions](https://github.com/Shuuui/flight-monitor/actions/workflows/monitor.yml/badge.svg)](https://github.com/Shuuui/flight-monitor/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.12+](https://img.shields.io/badge/Python-3.12+-3776AB.svg)](https://python.org)
-
-[🌐 项目主页](https://shuuui.github.io/flight-monitor) · [📋 示例报告](https://shuuui.github.io/flight-monitor/data/report.html)
 
 </div>
 
 ---
 
-## ✨ 功能一览
+## 平台支持现状
 
-| 功能 | 说明 |
-|------|------|
-| 🔍 **四平台比价** | 飞猪（接口逆向）+ 携程/去哪儿/同程（Playwright 自动化） |
-| 📅 **多日期对比** | 同时监控多个出发日期，自动挑出最便宜那天 |
-| 📈 **价格走势图** | SQLite 历史入库，多平台叠加折线图，7天趋势一目了然 |
-| 💬 **微信降价提醒** | Server酱推送，含价格/平台/航班/链接，推送去抖不轰炸 |
-| ⚙️ **GitHub Actions** | 免费定时运行（每天4次），无需服务器，Fork即用 |
-| 🌐 **自动生成报告** | 每轮抓取后自动生成 HTML 可视化报告，Push 到 GitHub Pages |
+| 平台 | 实现方式 | 状态 |
+|------|----------|------|
+| 飞猪 | httpx 逆向 MTOP 接口 | ✅ 可用 |
+| 去哪儿 | Playwright 抓 token + httpx 复用 | ✅ 可用 |
+| 同程 | Playwright 拦截 XHR | ✅ 可用 |
+| 携程 | Playwright 拦截 XHR | ⚠️ 代码保留，实测未抓成功 |
+| 途牛 | httpx 逆向 | ❌ 已下线，查价接口要求登录 |
 
-## 🚀 快速开始（5分钟）
+以上为 2026-12 实测结果。**只有前三个平台验证过能拿到价格**，`platforms` 里填 `fliggy,qunar,tongcheng` 就行。`ctrip` 和 `tuniu` 的代码留在仓库里供参考：携程页面能打开但接口返回「服务器发生异常」，没继续排查；途牛是查价接口整体要求登录，没有账号就没法用。
 
-### 方式一：GitHub Actions（推荐，无需服务器）
+## 功能
 
-1. **使用本仓库**：直接使用，或点右上角 [Fork](https://github.com/Shuuui/flight-monitor/fork) 一份到自己账号下（后续自己的改动不会影响这里）
+- **多平台比价**：同一航线同一天，各平台价格并列展示
+- **多日期对比**：一次配置多个出发日期，自动挑出最便宜那天
+- **历史入库**：SQLite 存储每轮价格，报告里画 7 天走势
+- **降价提醒**：Server酱推送到微信，含航线/日期/价格/平台/下单链接，带去抖
+- **GitHub Actions 定时跑**：每天 4 次（北京时间 03:00 / 09:00 / 15:00 / 21:00），不用自己开服务器
+- **自动生成报告**：每轮抓完生成 HTML 报告并提交到 `docs/data/`
 
-2. **配置行程**：在 Actions 标签页手动触发时填入参数，或修改 `config.example.yaml` 后改名为 `config.yaml` 提交
+## 快速开始
 
-3. **开启 GitHub Pages**：  
-   Settings → Pages → Source 选 `Deploy from branch` → Branch 选 `main` / `docs` 文件夹
+### 方式一：GitHub Actions
 
-4. **配置微信提醒**（可选）：  
-   - 访问 [sct.ftqq.com](https://sct.ftqq.com/) 扫码登录，获取 `SendKey`  
-   - Settings → Secrets and variables → Actions → New repository secret  
-   - Name: `SERVERCHAN_SEND_KEY`，Value: 你的 SendKey
+1. **Fork 或直接使用本仓库**（直接在别人的仓库上跑，数据提交不上去，建议 Fork 一份到自己的账号）
 
-5. **手动触发测试**：  
-   Actions → `Flight Price Monitor` → `Run workflow` → 填入行程参数 → Run
+2. **配置行程**：不需要改代码。在 Actions 页面手动触发时填参数即可；也可以用默认值——默认是泸州 → 北京，2026-09-30 / 10-01 / 10-02
+
+3. **开启 GitHub Pages**（可选，为了看报告）：Settings → Pages → Source 选 `Deploy from branch` → Branch `main`，目录 `/docs`
+
+4. **配置微信提醒**（可选）：
+   - 到 [sct.ftqq.com](https://sct.ftqq.com/) 扫码登录，拿到 `SendKey`
+   - Settings → Secrets and variables → Actions → New repository secret
+   - Name 填 `SERVERCHAN_SEND_KEY`，Value 填你的 SendKey
+   - **名字必须一模一样**，对不上会导致提醒静默失效（不是报错，是无声无息不推）
+
+5. **手动触发**：Actions → `Flight Price Monitor` → `Run workflow` → 填参数 → Run
+
+触发的参数包括 `from_code` / `from_name` / `to_code` / `to_name` / `depart_dates` / `return_dates` / `platforms` / `threshold`，都会传给 `scripts/build_config.py` 生成当次的 `config.yaml`。
 
 ### 方式二：本地运行
 
 ```bash
 git clone https://github.com/Shuuui/flight-monitor.git
-cd flight-price-monitor
+cd flight-monitor
 
-# Python 3.12+（需要 uv 或直接 pip）
-# 下文统一用 python3；若你的环境里命令就叫 python，把 python3 换成 python 即可
+# Python 3.12+
+# 下文统一用 python3；如果你的环境里命令就叫 python，换成 python 即可
 python3 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-python3 -m playwright install chromium              # 携程/去哪儿/同程需要
+python3 -m playwright install chromium               # 去哪儿/同程/携程需要
 
 # 配置
-cp config.example.yaml config.yaml
-# 编辑 config.yaml，修改航线和日期...
+cp config.example.yaml config.yaml                   # Windows: Copy-Item config.example.yaml config.yaml
 
-# 运行一次（测试用）
+# 跑一次
 python3 main.py --once
 
-# 定时运行（持续监控）
-nohup python3 main.py &
+# 持续定时跑（前台）
+python3 main.py
+
+# 后台跑
+nohup python3 main.py &                              # Linux/macOS；Windows 建议用「任务计划程序」跑 pythonw main.py
 ```
 
-## ⚙️ 配置说明
+`config.yaml` 在 `.gitignore` 里，不会被提交。
+
+首次跑建议把 `crawler.headless` 设成 `false`，能看见浏览器在做什么，出问题好排查。
+
+## 命令行参数
+
+```
+python3 main.py [-h] [-c CONFIG] [--once] [--login PLATFORM]
+```
+
+| 参数 | 说明 |
+|------|------|
+| `-c, --config` | 配置文件路径，默认 `config.yaml` |
+| `--once` | 只跑一轮就退出，测试用 |
+| `--login` | 弹出可见浏览器手动登录并保存会话，可选 `ctrip` / `fliggy` / `qunar` / `tongcheng` |
+
+## 配置说明
 
 ```yaml
 routes:
-  - from: LZO          # 出发地三字码
-    from_name: 泸州
-    to: BJS             # 目的地三字码
-    to_name: 北京
+  - from: SZX          # 出发地三字码
+    from_name: 深圳
+    to: KMG            # 目的地三字码
+    to_name: 昆明
     dates:
-      - "2026-09-30"
-      - "2026-10-01"
-      - "2026-10-02"
-    alert_threshold: 800  # 低于此价触发微信提醒（0 = 关闭）
+      - "2026-09-25"
+    alert_threshold: 500  # 低于此价触发提醒（元，0 = 不启用）
 
-  - from: BJS           # 回程
-    from_name: 北京
-    to: LZO
-    to_name: 泸州
+  - from: KMG          # 回程单独写一条
+    from_name: 昆明
+    to: SZX
+    to_name: 深圳
     dates:
-      - "2026-10-06"
-    alert_threshold: 800
+      - "2026-10-07"
+    alert_threshold: 1000
 
-platforms: [fliggy, qunar, tongcheng]  # 可选: ctrip, fliggy, qunar, tongcheng（tuniu 已需登录，见下方说明）
+platforms: [fliggy, qunar, tongcheng]
 
 notifier:
-  push_drop_min: 30     # 降幅 ≥ 30元 才再次推送
+  push_drop_min: 30    # 比上次推送价降 ≥ 30 元才再推
+  push_rise_min: 50    # 涨 ≥ 50 元才再推
   serverchan:
     enabled: true
     send_key: "SCTxxxxxxxxxx"
 ```
+
+其他可调项见 `config.example.yaml`，包括 `schedule.interval_minutes` / `schedule.jitter_minutes`（定时间隔与随机扰动）、`crawler.delay_min` / `delay_max`（请求间隔）、`output.db_path` / `log_path`。
 
 ### 常用城市三字码
 
@@ -108,53 +135,57 @@ notifier:
 | 泸州 | LZO | 厦门 | XMN | 武汉 | WUH |
 | 南京 | NKG | 贵阳 | KWE | 三亚 | SYX |
 
-## 📂 项目结构
+## 项目结构
 
 ```
-flight-price-monitor/
-├── main.py                    # 主入口（定时调度）
+flight-monitor/
+├── main.py                    # 入口：读配置、建任务、定时调度
 ├── config.example.yaml        # 配置模板
 ├── requirements.txt
-├── crawlers/                  # 各平台爬虫
+├── crawlers/
+│   ├── base.py                # 爬虫基类（Playwright 启动、XHR 收集、重试）
 │   ├── fliggy.py              # 飞猪（httpx 逆向，MTOP listingsearch v2.2）
-│   ├── tuniu.py               # 途牛（已不可用，保留代码供参考）
-│   ├── ctrip.py               # 携程（Playwright）
-│   ├── qunar.py               # 去哪儿（Playwright）
-│   └── tongcheng.py           # 同程（Playwright）
-├── core/                      # 核心模块
-│   ├── models.py              # 数据模型
-│   ├── storage.py             # SQLite 存储
-│   ├── alerter.py             # 低价告警逻辑
+│   ├── qunar.py               # 去哪儿（浏览器抓 token，httpx 复用）
+│   ├── tongcheng.py           # 同程（Playwright）
+│   ├── ctrip.py               # 携程（Playwright，实测失败）
+│   └── tuniu.py               # 途牛（已下线，代码留作参考）
+├── core/
+│   ├── models.py              # FlightPrice / Route 数据模型
+│   ├── storage.py             # SQLite 存储与告警状态
+│   ├── alerter.py             # 比价与低价判断
 │   ├── notifier.py            # Server酱推送
-│   └── scheduler.py           # APScheduler 调度
+│   ├── scheduler.py           # APScheduler 定时
+│   └── logger.py              # 日志（控制台 + 滚动文件）
 ├── scripts/
 │   ├── build_config.py        # Actions 参数 → config.yaml
-│   ├── export_results.py      # SQLite → JSON（供 Pages 用）
-│   └── render_report.py       # JSON → HTML 可视化报告
+│   ├── export_results.py      # SQLite → latest.json
+│   └── render_report.py       # latest.json → report.html
 ├── .github/workflows/
 │   └── monitor.yml            # GitHub Actions 工作流
-└── docs/                      # GitHub Pages
-    ├── index.html             # 项目介绍主页
-    └── data/
-        ├── latest.json        # 最新抓取结果（自动更新）
-        └── report.html        # 可视化比价报告（自动更新）
+└── docs/                      # GitHub Pages 根目录
+    ├── index.html             # 项目介绍页
+    └── live.html              # 跳到 data/report.html
 ```
 
-## ⚠️ 注意事项
+运行时生成、不进仓库的目录：`data/`（SQLite）、`logs/`、`debug/`（解析失败时的截图和响应）、`user_data/`（各平台浏览器会话）。
 
-- 本项目仅用于**个人学习和出行参考**，请勿高频请求
-- 爬虫可能因平台改版失效，如遇 `NO_RESULTS` 请查看 `debug/` 目录排查
-- 价格为含税最低价，与实付价可能有小幅差异，以购票页面为准
-- **飞猪**走 MTOP `mtop.trip.flight.listingsearch` v2.2（POST，匿名可查）。旧版
-  `mtop.trip.flight.flightSearch` v1.0 已被阿里业务下线（返回 `NOT_SUPPORT`），
-  换客户端指纹无效，遇到同样报错请重新逆向新版接口。
-- 飞猪请求过密会触发风控（`RGV587_ERROR` / `x5secdata`），默认速率限制为
-  3 次/60 秒，命中风控后本次抓取直接跳过、等 IP 冷却；抓取多日期航线时请留意。
-- **途牛已不可用**：`/wzt/flight/v1/listFlight` 现在对所有请求（含真实浏览器会话）
-  返回 `{"errorCode":710114,"msg":"请登录"}`，查价接口已整体挪到登录态之后，
-  桌面站的匿名接口只有城市列表和特价推荐，没有任意航线搜索。因此 `tuniu`
-  不再列入默认平台；如需自建，得自己维护登录会话，不在本项目支持范围内。
+## 注意事项
 
-## 📄 License
+- 本项目仅用于**个人学习和出行参考**，别拿去做高频请求
+- 价格是含税最低价，和实付可能有小幅差异，以购票页面为准
+- **飞猪**走 MTOP `mtop.trip.flight.listingsearch` v2.2（POST，匿名可查，不需要登录）。
+  旧版 `mtop.trip.flight.flightSearch` v1.0 已被阿里业务下线，返回 `NOT_SUPPORT`，
+  换客户端指纹没用。同理，接口再改版的话需要重新逆向。
+- 飞猪请求过密会触发风控（`RGV587_ERROR` / `x5secdata`），触发后是**整 IP 冷却**，
+  换 UA、换指纹都没用，得等十几分钟。代码里限制 3 次/60 秒，命中后直接跳过本轮。
+  一个航线配多个日期时要注意这个上限。
+- **去哪儿**的接口需要一个浏览器 token，第一次跑会启动浏览器抓一次存到
+  `user_data/qunar/token.json`（代码里保守按 20 小时算过期，过期后自动重新抓）。
+- **途牛已不可用**：`/wzt/flight/v1/listFlight` 现在对所有请求（包括真实浏览器会话）
+  返回 `{"errorCode":710114,"msg":"请登录"}`，查价接口整体挪到了登录态后面。
+  桌面站还有匿名接口，但只有城市列表和特价推荐，没有任意航线搜索。
+- 平台改版导致抓不到价格时，把 `crawler.debug` 打开，截图和原始响应会落到 `debug_dir` 里。
+
+## License
 
 MIT © 2026 [Shuuui](https://github.com/Shuuui)
