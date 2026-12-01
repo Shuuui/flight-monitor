@@ -72,33 +72,57 @@ python3 -m playwright install chromium               # 去哪儿/同程/携程�
 # 配置
 cp config.example.yaml config.yaml                   # Windows: Copy-Item config.example.yaml config.yaml
 
-# 跑一次
-python3 main.py --once
-
-# 持续定时跑（前台）
+# 跑一轮：抓取 → 汇总推送 → 生成报告，然后退出
 python3 main.py
 
-# 后台跑
-nohup python3 main.py &                              # Linux/macOS；Windows 建议用「任务计划程序」跑 pythonw main.py
+# 配 crontab 定时（推荐；服务器上就是这么跑的）
+0 9,21 * * * cd /opt/flight-monitor && python3 main.py >> logs/cron.log 2>&1
+
+# 可选：常驻模式，用内置 APScheduler 按 config.yaml 的 schedule 段定时
+python3 main.py --daemon
 ```
 
-`config.yaml` 在 `.gitignore` 里，不会被提交。
+`main.py` 默认就是**单次执行**，跑完一轮立即退出——定时交给 crontab / 1Panel 计划任务 /
+Windows 任务计划程序。`--daemon` 才是不退出的常驻模式，`schedule.times` 只在 `--daemon`
+下生效。`config.yaml` 在 `.gitignore` 里，不会被提交。
+
 
 首次跑建议把 `crawler.headless` 设成 `false`，能看见浏览器在做什么，出问题好排查。
 
-### 方式三：Docker / 服务器常驻
+### 方式三：Docker / 服务器
 
-仓库带了 `Dockerfile`、`docker-compose.yml`、`.dockerignore`：
+`main.py` 默认单次执行，所以容器跑完一轮就退出，**定时靠外部触发**。仓库带了
+`Dockerfile`、`docker-compose.yml`、`.dockerignore`，编排里 `restart: "no"` 就是这个意思。
 
 ```bash
 cp config.example.yaml config.yaml     # 改 headless: true
-docker compose up -d --build
-docker compose logs -f
+docker compose run --rm flight-monitor        # 手动跑一轮，看日志
+```
+
+之后配 crontab 或 1Panel「计划任务」定时调用同一行即可：
+
+```bash
+0 9,21 * * * cd /opt/flight-monitor && docker compose run --rm flight-monitor
 ```
 
 容器里 `crawler.headless` 必须设成 `true`（没有显示器），`data/`、`logs/`、
 `user_data/` 三个目录要挂出来，否则容器重建后历史价格和去哪儿 token 都会丢。
 compose 里已经把 `shm_size` 设成 1GB，Chromium 用默认 64MB 会崩。
+
+<details>
+<summary>想改用常驻模式（容器自己按 schedule.times 定时，不用 crontab）</summary>
+
+在 `docker-compose.yml` 的 service 里加两行，再 `docker compose up -d`：
+
+```yaml
+    command: ["python", "main.py", "--daemon"]
+    restart: unless-stopped
+```
+
+此时 `schedule.times` 才生效，容器会一直挂着、到点自己跑一轮。代价是常驻占内存，
+而且一旦进程挂了要靠 `restart` 拉起，日志也更容易堆积。
+</details>
+
 
 **1Panel 部署**（编排 / 创建容器 / 计划任务三种方式）见
 [`docs/deploy-1panel.md`](docs/deploy-1panel.md)。
@@ -112,13 +136,15 @@ compose 里已经把 `shm_size` 设成 1GB，Chromium 用默认 64MB 会崩。
 ## 命令行参数
 
 ```
-python3 main.py [-h] [-c CONFIG] [--once] [--login PLATFORM]
+python3 main.py [-h] [-c CONFIG] [--once] [--daemon] [--login PLATFORM]
 ```
 
 | 参数 | 说明 |
 |------|------|
 | `-c, --config` | 配置文件路径，默认 `config.yaml` |
-| `--once` | 只跑一轮就退出，测试用 |
+| （无参数） | **默认行为**：跑一轮抓取并汇总推送，然后退出。定时交给 crontab / 计划任务 |
+| `--once` | 同默认行为，保留兼容；显式写出来意图更清楚 |
+| `--daemon` | 常驻模式，用内置 APScheduler 按 `schedule` 段定时，不退出 |
 | `--login` | 弹出可见浏览器手动登录并保存会话，可选 `ctrip` / `fliggy` / `qunar` / `tongcheng` |
 
 ## 配置说明
@@ -152,6 +178,8 @@ alert:
   max_stops: -1             # 经停次数上限：0=只要直飞，-1=不限
 
 schedule:
+  # 只在 `--daemon` 常驻模式 / 容器常驻模式下生效；
+  # 默认单次执行模式（crontab 触发）下这两段都不起作用。
   times: ["09:00", "21:00"] # 每天在这些时间点各抓一轮并推送
   interval_minutes: 90      # 不配 times 时才用：按间隔跑
   jitter_minutes: 30        # 间隔模式的随机扰动（分钟）

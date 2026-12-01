@@ -1,8 +1,10 @@
 # 在 1Panel 上部署
 
-这个项目**不是 Web 服务**，没有端口、没有页面需要访问——它是一个跑在后台的定时爬虫，
-抓到满足条件的票就通过 Server酱 推微信。所以 1Panel 里不需要「建网站」，
-只需要一个长期运行的容器（或者用计划任务定时跑一次）。
+这个项目**不是 Web 服务**，没有端口、没有页面需要访问——它是一个跑一轮就退出的爬虫，
+抓到满足条件的票就通过 Server酱 推微信。
+
+`main.py` 默认是**单次执行**：抓一轮 → 汇总推送 → 退出。所以标准做法是
+**「构建镜像一次 + 用 1Panel 计划任务定时跑」**，不需要常驻容器。
 
 仓库里已经带了 `Dockerfile`、`docker-compose.yml`、`.dockerignore`，直接用就行。
 
@@ -38,11 +40,10 @@ alert:
   max_duration_minutes: 600
   max_stops: -1
 
-schedule:
-  times:
-    - "09:00"
-    - "21:00"
-  run_on_start: false
+# 单次执行模式下这段不起作用，调度交给 1Panel 计划任务；
+# 只有改用 `--daemon` 常驻时才需要它。
+# schedule:
+#   times: ["09:00", "21:00"]
 
 crawler:
   headless: true          # 容器里必须 true
@@ -64,7 +65,15 @@ notifier:
     send_key: "你的 SendKey"
 ```
 
-## 方式一：1Panel「编排」启动（推荐，长期常驻）
+## 整体流程（三步）
+
+1. **建镜像**（改代码后才需要重建）
+2. **手动跑一轮**，确认能抓到价、能收到微信
+3. **建计划任务**，让它每天定时跑
+
+下面分别说两种建镜像的方式，计划任务在最后。
+
+## 方式一：1Panel「编排」建镜像（推荐）
 
 ### 先建 `.env`（这一步不做，一定会报 `open Dockerfile: no such file or directory`）
 
@@ -89,7 +98,7 @@ EOF
 
 1Panel → 容器 → 编排 → 创建编排：
 
-- **名称**：`flight-monitor`（要和 `.env` 里的路径对得上，但路径本身是手填的绝对值，不受名称影响）
+- **名称**：`flight-monitor`
 - **路径**：`/opt/flight-monitor`
 - **内容**：粘贴仓库里的 `docker-compose.yml`（就是下面这份）
 
@@ -104,7 +113,7 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
     image: flight-monitor:latest
     container_name: flight-monitor
-    restart: unless-stopped
+    restart: "no"
     environment:
       TZ: Asia/Shanghai
     volumes:
@@ -120,14 +129,16 @@ services:
         max-file: "3"
 ```
 
-保存后点「启动」，1Panel 会 `docker compose up -d --build` 帮你建镜像并拉起。
+保存后点「启动」，1Panel 会 `docker compose up -d --build` 建镜像。
+因为 `restart: "no"`，容器跑完一轮自己就退了——这是正常的，不是失败。
+你可以先在这里手动跑一轮验证，之后建计划任务定时调用它。
 
 > `.env` 里没写 `FLIGHT_MONITOR_DIR` 时，`${FLIGHT_MONITOR_DIR:-.}` 退化成 `.`，
-> 就又回到了“在 1Panel 目录里找 Dockerfile”的错误——所以这一项**必须写**。
+> 就又回到了"在 1Panel 目录里找 Dockerfile"的错误——所以这一项**必须写**。
 
-## 方式二：1Panel「容器」手动创建
+## 方式二：终端里直接 build（最省事）
 
-先在终端把镜像构建出来（只做一次，改代码后重跑）：
+不用编排，直接在终端建镜像，只做一次，改代码后重跑：
 
 ```bash
 cd /opt/flight-monitor
@@ -135,63 +146,85 @@ docker build -t flight-monitor:latest . \
   --build-arg PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
 ```
 
-然后 1Panel → 容器 → 创建容器：
-
-| 项目 | 填什么 |
-|------|--------|
-| 名称 | `flight-monitor` |
-| 镜像 | `flight-monitor:latest` |
-| 重启策略 | `unless-stopped` |
-| 端口 | **不用映射**（没有 Web 端口） |
-| 环境变量 | `TZ=Asia/Shanghai` |
-| 挂载 1 | 宿主机 `/opt/flight-monitor/config.yaml` → 容器 `/app/config.yaml`（只读） |
-| 挂载 2 | 宿主机 `/opt/flight-monitor/data` → 容器 `/app/data` |
-| 挂载 3 | 宿主机 `/opt/flight-monitor/logs` → 容器 `/app/logs` |
-| 挂载 4 | 宿主机 `/opt/flight-monitor/user_data` → 容器 `/app/user_data` |
-
-## 方式三：1Panel 计划任务 + 一次性容器（更省资源）
-
-不想常驻进程的话，用「计划任务 → Shell 脚本」定时跑 `--once`：
+构建完手动跑一轮验证：
 
 ```bash
-cd /opt/flight-monitor && docker run --rm \
+cd /opt/flight-monitor
+docker run --rm \
   -v "$PWD/config.yaml:/app/config.yaml:ro" \
   -v "$PWD/data:/app/data" \
   -v "$PWD/logs:/app/logs" \
   -v "$PWD/user_data:/app/user_data" \
   --shm-size=1g \
   -e TZ=Asia/Shanghai \
-  flight-monitor:latest python main.py --once
+  flight-monitor:latest
 ```
 
-计划任务里建两条（09:00 / 21:00），或者一条 `0 9,21 * * *`。
-这种方式下 `config.yaml` 里的 `schedule` 段可以删掉——调度交给 1Panel。
+看到日志里出现「本轮抓取结束」并且进程退出（exit 0）就对了。
+`data/`、`logs/`、`user_data/` 必须挂出来，否则每次都是新环境：历史价格丢失，
+去哪儿还要重新跑一遍浏览器握手抓 token，慢且容易触发风控。
 
-注意 `docker run --rm` 每次都是新容器，所以 `user_data/` 必须挂出来，
-否则每次都要重新跑一遍浏览器握手去抓去哪儿 token，很慢还容易被风控。
+## 方式三：1Panel 计划任务（定时触发，必须做）
+
+1Panel → 计划任务 → 创建计划任务：
+
+- **类型**：Shell 脚本
+- **名称**：`flight-monitor-daily`
+- **执行周期**：每天 → `09:00`、`21:00`（或自定义 Cron `0 9,21 * * *`）
+- **脚本内容**（二选一，取决于你怎么建的镜像）：
+
+```bash
+# A. 用方式二的镜像
+cd /opt/flight-monitor && docker run --rm \
+  -v "$PWD/config.yaml:/app/config.yaml:ro" \
+  -v "$PWD/data:/app/data" \
+  -v "$PWD/logs:/app/logs" \
+  -v "$PWD/user_data:/app/user_data" \
+  --shm-size=1g -e TZ=Asia/Shanghai \
+  flight-monitor:latest >> logs/cron.log 2>&1
+```
+
+```bash
+# B. 用方式一的编排（镜像已经在 compose 里建好了）
+cd /opt/flight-monitor && docker compose run --rm flight-monitor >> logs/cron.log 2>&1
+```
+
+> 脚本里不要加 `-it`。计划任务没有终端，带 `-t` 会报
+> `the input device is not a TTY` 然后失败。
+
+两条时间点可以建两条任务，也可以一条 `0 9,21 * * *`。
+这种方式下配置里的 `schedule` 段可以整段删掉——调度交给 1Panel。
+
+## 如果你想改成常驻模式
+
+不用计划任务、让容器自己按 `schedule.times` 定时跑：在编排里把 `restart` 改成
+`unless-stopped`，并加一行 `command: ["python", "main.py", "--daemon"]`。
+
+代价：容器常驻占内存；进程挂了要靠 `restart` 拉起；`docker logs` 会越来越大。
+单次执行 + 计划任务更省资源，也更容易排查（每次都有干净的一轮日志）。
 
 ## 验证部署
 
 ```bash
-# 看容器是否在跑
-docker ps | grep flight-monitor
+# 配置对不对、能不能抓、能不能推（跑完会自己退出）
+cd /opt/flight-monitor && docker compose run --rm flight-monitor
 
-# 看日志（应该有「已启用推送」「启动每日定时调度，时间点：09:00、21:00」）
-docker logs -f flight-monitor
-
-# 手动触发一轮，确认能抓到价、能收到推送
-docker exec -it flight-monitor python main.py --once
+# 历史数据是否落盘
+ls -l /opt/flight-monitor/data/prices.db
 ```
 
-日志文件同时落在宿主机 `/opt/flight-monitor/logs/monitor.log`，
-也可以在 1Panel → 容器 → 日志 里直接看。
+日志同时落在宿主机 `/opt/flight-monitor/logs/monitor.log`。
+
+想看付费结果又不想等定时，直接手动执行计划任务里那段脚本即可。
 
 ## 踩坑提醒
 
 - **`headless` 一定要 `true`**。容器里没有 X server，设 `false` 会直接崩。
 - **`shm_size` 别省**。Chromium 默认 64MB 共享内存会随机崩，给到 1GB。
   用「创建容器」方式时容易漏掉这一项，日志里表现为浏览器启动后立刻退出。
-- **时区**。`TZ=Asia/Shanghai`，否则 `schedule.times` 的 09:00 会按 UTC 算。
+- **时区**。`TZ=Asia/Shanghai`，否则日志时间和日期判断会按 UTC 算。
+- **容器跑完就退出不是故障**。默认单次执行，`docker ps` 里看不到它是正常的，
+  用 `docker ps -a` 或看日志确认这一轮有没有跑完。
 - **`context deadline exceeded` 拉不到 `registry-1.docker.io`**。这是 Docker Hub
   直连超时，和代码无关。有两种解法：
   1. **配镜像加速（推荐先做这个）**：1Panel → 容器 → 配置 → 镜像加速，
@@ -213,8 +246,10 @@ docker exec -it flight-monitor python main.py --once
   node 驱动会直接起不来，报
   `node: error while loading shared libraries: libatomic.so.1`。
   Dockerfile 里已经装了 `libatomic1`，自己改镜像时别漏。
+- **`the input device is not a TTY`**。计划任务里 `docker run` / `docker compose run`
+  不要带 `-it`。
 - **飞猪风控**。容器 IP 和家里 IP 是同一个出口，触发 RGV587 后整机冷却十几分钟。
-  `schedule.times` 别配太密，两次之间至少隔几小时。
+  计划任务别配太密，两次之间至少隔几小时。
 - **数据持久化**。`data/`（SQLite）、`logs/`、`user_data/`（去哪儿 token 会话）
   必须挂出来，否则容器重建后历史价格和 token 全丢，去哪儿要重新跑一遍浏览器握手。
 - **不要把 `config.yaml` 提交到 git**。它已经在 `.gitignore` 里，token 别泄露。
