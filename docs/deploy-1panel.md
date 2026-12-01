@@ -75,7 +75,10 @@ notifier:
 ```yaml
 services:
   flight-monitor:
-    build: .
+    build:
+      context: .
+      args:
+        PLAYWRIGHT_DOWNLOAD_HOST: ${PLAYWRIGHT_DOWNLOAD_HOST:-}
     image: flight-monitor:latest
     container_name: flight-monitor
     restart: unless-stopped
@@ -96,13 +99,14 @@ services:
 
 保存后点「启动」，1Panel 会 `docker compose up -d --build` 帮你建镜像并拉起。
 
-如果 1Panel 版本比较老、没有「编排」入口，就在终端里直接跑：
+国内构建时 Chromium 大概率拉不下来（`cdn.playwright.dev` 超时）。在同目录建一个 `.env`：
 
 ```bash
-cd /opt/flight-monitor
-docker compose up -d --build      # 或 docker-compose up -d --build
-docker compose logs -f            # 看日志
+PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
 ```
+
+compose 会把这个值当构建参数传给 `Dockerfile`。`/opt/flight-monitor/.env`
+记得别提交（`.gitignore` 里没有它，别 `git add .` 就行了）。
 
 ## 方式二：1Panel「容器」手动创建
 
@@ -110,7 +114,8 @@ docker compose logs -f            # 看日志
 
 ```bash
 cd /opt/flight-monitor
-docker build -t flight-monitor:latest .
+docker build -t flight-monitor:latest . \
+  --build-arg PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
 ```
 
 然后 1Panel → 容器 → 创建容器：
@@ -145,6 +150,9 @@ cd /opt/flight-monitor && docker run --rm \
 计划任务里建两条（09:00 / 21:00），或者一条 `0 9,21 * * *`。
 这种方式下 `config.yaml` 里的 `schedule` 段可以删掉——调度交给 1Panel。
 
+注意 `docker run --rm` 每次都是新容器，所以 `user_data/` 必须挂出来，
+否则每次都要重新跑一遍浏览器握手去抓去哪儿 token，很慢还容易被风控。
+
 ## 验证部署
 
 ```bash
@@ -169,11 +177,15 @@ docker exec -it flight-monitor python main.py --once
 - **时区**。`TZ=Asia/Shanghai`，否则 `schedule.times` 的 09:00 会按 UTC 算。
 - **国内拉镜像慢**。1Panel → 容器 → 配置 → 镜像加速，填个国内代理；
   1Panel 面板本身也提供「镜像加速」开关。
-- **Playwright Chromium 下载慢**。构建时卡在 `playwright install` 可换源：
-  ```dockerfile
-  ENV PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
-  ```
-  加在 `Dockerfile` 的 `FROM` 之后、`pip install` 之前。
+- **构建会卡两次下载**，都是国内网络问题，实测都遇到过：
+  1. `pip install` 慢 → 给 pip 加国内源（1Panel 终端里 `pip config set global.index-url
+     https://pypi.tuna.tsinghua.edu.cn/simple`，或者 Dockerfile 里加 `-i` 参数）。
+  2. `playwright install` 报 `ENOTFOUND cdn.playwright.dev` → 用上面的
+     `PLAYWRIGHT_DOWNLOAD_HOST` 换成 npmmirror。
+- **`libatomic.so.1` 找不到**。`python:3.12-slim` 没有这个库，Playwright 自带的
+  node 驱动会直接起不来，报
+  `node: error while loading shared libraries: libatomic.so.1`。
+  Dockerfile 里已经装了 `libatomic1`，自己改镜像时别漏。
 - **飞猪风控**。容器 IP 和家里 IP 是同一个出口，触发 RGV587 后整机冷却十几分钟。
   `schedule.times` 别配太密，两次之间至少隔几小时。
 - **数据持久化**。`data/`（SQLite）、`logs/`、`user_data/`（去哪儿 token 会话）

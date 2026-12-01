@@ -3,7 +3,12 @@
 # 填目录映射，等价于下面这些配置（对照着填即可）。
 services:
   flight-monitor:
-    build: .
+    build:
+      context: .
+      # 国内拉 Chromium 慢/失败时，在同目录建 .env 写：
+      #   PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
+      args:
+        PLAYWRIGHT_DOWNLOAD_HOST: ${PLAYWRIGHT_DOWNLOAD_HOST:-}
     image: flight-monitor:latest
     container_name: flight-monitor
     restart: unless-stopped
