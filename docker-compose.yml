@@ -1,0 +1,28 @@
+# 本地/服务器直接用 docker compose 起的参考文件。
+# 1Panel 里不用这个文件：1Panel 的「容器 → 创建容器」会用界面选镜像、
+# 填目录映射，等价于下面这些配置（对照着填即可）。
+services:
+  flight-monitor:
+    build: .
+    image: flight-monitor:latest
+    container_name: flight-monitor
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      # 配置、数据库、日志、浏览器会话都落在宿主目录，容器重建不丢
+      - ./config.yaml:/app/config.yaml:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./user_data:/app/user_data
+    # Chromium 需要足够的共享内存，默认 64MB 会崩
+    shm_size: "1gb"
+    # 让容器内 Chromium 能正常起（1Panel/Docker 默认的 seccomp 一般够用，
+    # 若日志里出现浏览器启动失败再加下面两行）
+    # security_opt:
+    #   - seccomp:unconfined
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

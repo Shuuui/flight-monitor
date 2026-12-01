@@ -86,6 +86,23 @@ nohup python3 main.py &                              # Linux/macOS；Windows 建
 
 首次跑建议把 `crawler.headless` 设成 `false`，能看见浏览器在做什么，出问题好排查。
 
+### 方式三：Docker / 服务器常驻
+
+仓库带了 `Dockerfile`、`docker-compose.yml`、`.dockerignore`：
+
+```bash
+cp config.example.yaml config.yaml     # 改 headless: true
+docker compose up -d --build
+docker compose logs -f
+```
+
+容器里 `crawler.headless` 必须设成 `true`（没有显示器），`data/`、`logs/`、
+`user_data/` 三个目录要挂出来，否则容器重建后历史价格和去哪儿 token 都会丢。
+compose 里已经把 `shm_size` 设成 1GB，Chromium 用默认 64MB 会崩。
+
+**1Panel 部署**（编排 / 创建容器 / 计划任务三种方式）见
+[`docs/deploy-1panel.md`](docs/deploy-1panel.md)。
+
 ## 命令行参数
 
 ```
@@ -167,6 +184,8 @@ flight-monitor/
 ├── main.py                    # 入口：读配置、建任务、定时调度
 ├── config.example.yaml        # 配置模板
 ├── requirements.txt
+├── Dockerfile                 # 容器镜像（含 Playwright Chromium）
+├── docker-compose.yml         # 常驻部署参考
 ├── crawlers/
 │   ├── base.py                # 爬虫基类（Playwright 启动、XHR 收集、重试）
 │   ├── fliggy.py              # 飞猪（httpx 逆向，MTOP listingsearch v2.2）
@@ -189,7 +208,8 @@ flight-monitor/
 │   └── monitor.yml            # GitHub Actions 工作流
 └── docs/                      # GitHub Pages 根目录
     ├── index.html             # 项目介绍页
-    └── live.html              # 跳到 data/report.html
+    ├── live.html              # 跳到 data/report.html
+    └── deploy-1panel.md       # 1Panel 部署说明
 ```
 
 运行时生成、不进仓库的目录：`data/`（SQLite）、`logs/`、`debug/`（解析失败时的截图和响应）、`user_data/`（各平台浏览器会话）。

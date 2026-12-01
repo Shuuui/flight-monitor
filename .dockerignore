@@ -1,0 +1,24 @@
+# 构建镜像时排除的东西（1Panel 构建会读这个文件）
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+*.pyo
+pylibs/
+wheels/
+tmp/
+ms-playwright/
+data/
+logs/
+debug/
+debug_*/
+user_data/
+user_data_*/
+config.yaml
+*.db
+nohup.out
+.DS_Store
+Dockerfile
+docker-compose.yml
+.dockerignore
