@@ -225,7 +225,8 @@ class TuniuCrawler(BaseCrawler):
                 return None
             time.sleep(self.backoff_s * (2 if blocked else 1))
 
-    def fetch(self, from_city: str, to_city: str, dates: List[str]) -> List[FlightPrice]:
+    def fetch(self, from_city: str, to_city: str, dates: List[str],
+              from_name: str = "", to_name: str = "") -> List[FlightPrice]:
         results: List[FlightPrice] = []
         fc, tc = from_city.upper(), to_city.upper()
         for date in dates:

@@ -24,6 +24,7 @@ from typing import List, Optional
 
 import httpx
 
+from core.cities import CITY_NAMES, resolve_city_name
 from core.models import (FlightPrice, parse_duration, resolve_duration)
 from .base import BaseCrawler
 
@@ -40,16 +41,7 @@ class QunarCrawler(BaseCrawler):
         "&child=0&baby=0&cabinType=0"
     )
 
-    CITY_NAME = {
-        "SZX": "深圳", "KMG": "昆明", "PEK": "北京", "BJS": "北京",
-        "SHA": "上海", "PVG": "上海", "CAN": "广州", "HGH": "杭州",
-        "CTU": "成都", "XIY": "西安", "CKG": "重庆", "NKG": "南京",
-        "WUH": "武汉", "CSX": "长沙", "XMN": "厦门", "SYX": "三亚",
-        "HAK": "海口", "LJG": "丽江", "DLU": "大理", "JHG": "西双版纳",
-        "DIG": "香格里拉", "TCZ": "腾冲",
-        "FOC": "福州", "CGQ": "长春", "SHE": "沈阳", "HRB": "哈尔滨",
-        "TAO": "青岛", "DLC": "大连",
-    }
+    CITY_NAME = CITY_NAMES
 
     # 反自动化指纹脚本：让设备指纹与 iPhone UA 自洽，骗过 chloroFp 服务端校验
     # 关键：Ctrip 风控发现「iPhone UA + Win32/NVIDIA WebGL」矛盾会拒发指纹 token
@@ -109,72 +101,108 @@ class QunarCrawler(BaseCrawler):
         return "https://user.qunar.com/mobile/login.jsp"
 
     # ==================== 主流程 ====================
-    def fetch(self, from_city: str, to_city: str, dates: List[str]) -> List[FlightPrice]:
+    def fetch(self, from_city: str, to_city: str, dates: List[str],
+              from_name: str = "", to_name: str = "") -> List[FlightPrice]:
         results: List[FlightPrice] = []
-        for date in dates:
-            try:
-                flights = self._fetch_flights_one(from_city, to_city, date)
-            except Exception as e:
-                self.logger.exception("[qunar] %s 抓取异常: %s", date, e)
-                flights = []
-            if flights:
-                for f in flights:
-                    results.append(FlightPrice(
-                        platform=self.name,
-                        from_city=from_city, to_city=to_city,
-                        depart_date=date, price=f["price"],
-                        airline=f.get("airline") or "",
-                        flight_no=f.get("flight_no") or "",
-                        depart_time=f.get("depart_time") or "",
-                        arrive_time=f.get("arrive_time") or "",
-                        duration_minutes=f.get("duration_minutes") or 0,
-                        stops=f.get("stops") or 0,
-                    ))
-                self.logger.info("[qunar] %s 共 %d 个航班，最低 ¥%.0f", date,
-                                 len(flights), min(f["price"] for f in flights))
-            else:
-                self.logger.warning("[qunar] %s 未解析到价格", date)
-            self._sleep()
+        browser_cm = None
+        browser_ctx = None
+
+        def get_browser_ctx():
+            nonlocal browser_cm, browser_ctx
+            if browser_ctx is None:
+                browser_cm = self.browser()
+                browser_ctx = browser_cm.__enter__()
+                try:
+                    browser_ctx.add_init_script(self._STEALTH_JS)
+                except Exception:
+                    pass
+            return browser_ctx
+
+        try:
+            for idx, date in enumerate(dates):
+                try:
+                    flights = self._fetch_flights_one(
+                        from_city, to_city, date,
+                        from_name=from_name, to_name=to_name,
+                        get_ctx=get_browser_ctx,
+                    )
+                except Exception as e:
+                    self.logger.exception("[qunar] %s 抓取异常: %s", date, e)
+                    flights = []
+                if flights:
+                    for f in flights:
+                        results.append(FlightPrice(
+                            platform=self.name,
+                            from_city=from_city, to_city=to_city,
+                            depart_date=date, price=f["price"],
+                            airline=f.get("airline") or "",
+                            flight_no=f.get("flight_no") or "",
+                            depart_time=f.get("depart_time") or "",
+                            arrive_time=f.get("arrive_time") or "",
+                            duration_minutes=f.get("duration_minutes") or 0,
+                            stops=f.get("stops") or 0,
+                        ))
+                    self.logger.info("[qunar] %s 共 %d 个航班，最低 ¥%.0f", date,
+                                     len(flights), min(f["price"] for f in flights))
+                else:
+                    self.logger.warning("[qunar] %s 未解析到价格", date)
+                if idx + 1 < len(dates):
+                    self._sleep()
+        finally:
+            if browser_cm is not None:
+                try:
+                    browser_cm.__exit__(None, None, None)
+                except Exception:
+                    pass
         return results
 
-    def _fetch_flights_one(self, from_city: str, to_city: str, date: str) -> list:
+    def _fetch_flights_one(self, from_city: str, to_city: str, date: str,
+                           from_name: str = "", to_name: str = "",
+                           get_ctx=None) -> list:
         """单日期抓取：优先 httpx，失败回退浏览器，返回逐航班列表。"""
-        flights = self._flights_via_httpx(from_city, to_city, date)
+        flights = self._flights_via_httpx(
+            from_city, to_city, date, from_name=from_name, to_name=to_name)
         if flights:
             self.logger.info("[qunar] httpx 命中，省去浏览器")
             return flights
         self.logger.info("[qunar] httpx 未命中，回退浏览器")
-        flights = self._flights_via_browser(from_city, to_city, date)
+        flights = self._flights_via_browser(
+            from_city, to_city, date,
+            from_name=from_name, to_name=to_name, get_ctx=get_ctx)
         if flights:
             return flights
         # 浏览器可能只拦到请求、刷到了新 token 但没等到响应；
         # 再拿这个新鲜 token 走一次 httpx，通常就能命中。
-        flights = self._flights_via_httpx(from_city, to_city, date)
+        flights = self._flights_via_httpx(
+            from_city, to_city, date, from_name=from_name, to_name=to_name)
         if flights:
             self.logger.info("[qunar] 用浏览器刷新的 token 补抓成功")
         return flights
 
-    def _flights_via_httpx(self, from_city: str, to_city: str, date: str) -> list:
-        text = self._post_token_api(from_city, to_city, date, tag_prefix="httpx")
+    def _flights_via_httpx(self, from_city: str, to_city: str, date: str,
+                           from_name: str = "", to_name: str = "") -> list:
+        text = self._post_token_api(
+            from_city, to_city, date,
+            from_name=from_name, to_name=to_name, tag_prefix="httpx")
         if not text:
             return []
         return self._extract_qunar_flights(text)
 
     def _post_token_api(self, from_city: str, to_city: str, date: str,
+                        from_name: str = "", to_name: str = "",
                         tag_prefix: str = "httpx") -> Optional[str]:
         """用缓存 token 请求 touchInnerList，返回原始响应文本（风控返回 None）。"""
         token = self._load_token()
         if not token:
             return None
 
-        fc, tc = from_city.upper(), to_city.upper()
-        from_name = self.CITY_NAME.get(fc, from_city)
-        to_name = self.CITY_NAME.get(tc, to_city)
+        dep_name = resolve_city_name(from_city, from_name)
+        arr_name = resolve_city_name(to_city, to_name)
 
         # 基于模板构造新 body：替换城市/日期/时间戳，保留 Bella
         body = dict(token["body_template"])
-        body["depCity"] = from_name
-        body["arrCity"] = to_name
+        body["depCity"] = dep_name
+        body["arrCity"] = arr_name
         body["goDate"] = date
         body["firstRequest"] = True
         body["startNum"] = 0
@@ -206,7 +234,7 @@ class QunarCrawler(BaseCrawler):
             return None
 
         text = r.text
-        self._dump_raw_text(text, f"{tag_prefix}_{from_name}_{to_name}_{date}")
+        self._dump_raw_text(text, f"{tag_prefix}_{dep_name}_{arr_name}_{date}")
 
         if self._is_risk_text(text):
             self.logger.warning("[qunar] httpx 命中风控(1999)，可能是限流或token过期")
@@ -227,7 +255,9 @@ class QunarCrawler(BaseCrawler):
         return False
 
     # ==================== 浏览器单条查（兜底 + 刷新 token） ====================
-    def _flights_via_browser(self, from_city: str, to_city: str, date: str) -> list:
+    def _flights_via_browser(self, from_city: str, to_city: str, date: str,
+                             from_name: str = "", to_name: str = "",
+                             get_ctx=None) -> list:
         """浏览器跑一次页面：拦请求刷新 token + 解析响应拿逐航班价格。
 
         一次浏览器调用同时完成三件事：
@@ -235,11 +265,11 @@ class QunarCrawler(BaseCrawler):
         2. 拦截响应，解析逐航班价格
         3. 返回航班列表
         """
-        from_name = self.CITY_NAME.get(from_city.upper(), from_city)
-        to_name = self.CITY_NAME.get(to_city.upper(), to_city)
+        dep_name = resolve_city_name(from_city, from_name)
+        arr_name = resolve_city_name(to_city, to_name)
         url = self.URL_TPL.format(
-            from_name=urllib.parse.quote(from_name),
-            to_name=urllib.parse.quote(to_name),
+            from_name=urllib.parse.quote(dep_name),
+            to_name=urllib.parse.quote(arr_name),
             date=date,
         )
         self.logger.info("[qunar] 浏览器 GET %s", url)
@@ -249,53 +279,65 @@ class QunarCrawler(BaseCrawler):
             "cookies": None, "response_text": None,
         }
 
-        with self.browser() as ctx:
-            try:
-                ctx.add_init_script(self._STEALTH_JS)
-            except Exception:
-                pass
+        def run_on_ctx(ctx):
             page = self.new_page(ctx)
-
-            def on_request(req):
-                if "touchInnerList" in req.url and snap["headers"] is None:
-                    snap["headers"] = dict(req.headers)
-                    try:
-                        snap["body_template"] = json.loads(req.post_data or "{}")
-                    except Exception:
-                        snap["body_template"] = {}
-                    self.logger.info("[qunar] 拦截请求，Bella长度=%d",
-                                    len(snap["body_template"].get("Bella", "")))
-
-            def on_response(resp):
-                if "touchInnerList" in resp.url and snap["response_text"] is None:
-                    try:
-                        snap["response_text"] = resp.text()
-                    except Exception:
-                        pass
-
-            page.on("request", on_request)
-            page.on("response", on_response)
-
             try:
-                page.goto(url, wait_until="load")
-                # 轮询等待请求+响应都拿到
-                for _ in range(12):
-                    page.wait_for_timeout(2000)
-                    try:
-                        page.mouse.wheel(0, 1500)
-                    except Exception:
-                        pass
-                    if snap["response_text"] is not None:
-                        break
-            except Exception as e:
-                self.logger.warning("[qunar] 浏览器页面异常: %s", e)
+                def on_request(req):
+                    if "touchInnerList" in req.url and snap["headers"] is None:
+                        snap["headers"] = dict(req.headers)
+                        try:
+                            snap["body_template"] = json.loads(req.post_data or "{}")
+                        except Exception:
+                            snap["body_template"] = {}
+                        self.logger.info("[qunar] 拦截请求，Bella长度=%d",
+                                        len(snap["body_template"].get("Bella", "")))
 
-            # 导出 cookies
-            try:
-                ck = ctx.cookies()
-                snap["cookies"] = {c["name"]: c["value"] for c in ck}
-            except Exception:
-                snap["cookies"] = {}
+                def on_response(resp):
+                    if "touchInnerList" in resp.url and snap["response_text"] is None:
+                        try:
+                            snap["response_text"] = resp.text()
+                        except Exception:
+                            pass
+
+                page.on("request", on_request)
+                page.on("response", on_response)
+
+                try:
+                    page.goto(url, wait_until="load")
+                    # 按 500ms 轮询等待响应，拿到立即退出，避免白等
+                    for step in range(48):
+                        if snap["response_text"] is not None:
+                            break
+                        page.wait_for_timeout(500)
+                        if step % 4 == 3:
+                            try:
+                                page.mouse.wheel(0, 1500)
+                            except Exception:
+                                pass
+                except Exception as e:
+                    self.logger.warning("[qunar] 浏览器页面异常: %s", e)
+
+                # 导出 cookies
+                try:
+                    ck = ctx.cookies()
+                    snap["cookies"] = {c["name"]: c["value"] for c in ck}
+                except Exception:
+                    snap["cookies"] = {}
+            finally:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+
+        if get_ctx is not None:
+            run_on_ctx(get_ctx())
+        else:
+            with self.browser() as ctx:
+                try:
+                    ctx.add_init_script(self._STEALTH_JS)
+                except Exception:
+                    pass
+                run_on_ctx(ctx)
 
         # 存 token（供下次 httpx）
         if snap["headers"] and snap["body_template"] and snap["body_template"].get("Bella"):
@@ -304,7 +346,7 @@ class QunarCrawler(BaseCrawler):
 
         # 解析响应
         if snap["response_text"]:
-            self._dump_raw_text(snap["response_text"], f"browser_{from_name}_{to_name}_{date}")
+            self._dump_raw_text(snap["response_text"], f"browser_{dep_name}_{arr_name}_{date}")
             flights = self._extract_qunar_flights(snap["response_text"])
             if flights:
                 self.logger.info("[qunar] 浏览器解析到 %d 个航班", len(flights))
@@ -406,16 +448,19 @@ class QunarCrawler(BaseCrawler):
             # 同一航班会出现两份，前面那份字段被截断，用完整性判据筛掉
             if '"totalDuration"' not in win or '"name":[' not in win:
                 continue
-            air = re.search(r'"airCode"\s*:\s*\[\s*"([A-Z0-9]{2,8})"', win)
+            air_arr = re.search(r'"airCode"\s*:\s*\[([^\]]+)\]', win)
             dep = re.search(r'"depTime"\s*:\s*"(\d{1,2}:\d{2})"', win)
             arr = re.search(r'"arrTime"\s*:\s*"(\d{1,2}:\d{2})"', win)
             dur = re.search(r'"totalDuration"\s*:\s*"([^"]+)"', win)
             cross = re.search(r'"crossDayDesc"\s*:\s*"([^"]*)"', win)
             name = re.search(r'"name"\s*:\s*\[\s*"([^"]*)"', win)
             trans = re.search(r'"transCity"\s*:\s*"([^"]*)"', win)
-            if not (air and dep and arr):
+            if not (air_arr and dep and arr):
                 continue
-            flight_no = air.group(1)
+            codes = re.findall(r'"([A-Z0-9]{2,8})"', air_arr.group(1))
+            if not codes:
+                continue
+            flight_no = "/".join(codes)
             dep_t = cls._pad_time(dep.group(1))
             if (flight_no, dep_t) in sched:
                 continue            # 同航班同起飞时刻只留首次（完整）那条
@@ -423,32 +468,37 @@ class QunarCrawler(BaseCrawler):
             cross_days = 1 if (cross and "+" in cross.group(1)) else 0
             minutes = resolve_duration(
                 dep_t, arr_t, parse_duration(dur.group(1)) if dur else 0, cross_days)
+            stops = max(len(codes) - 1, 1 if (trans and trans.group(1).strip()) else 0)
             sched[(flight_no, dep_t)] = {
                 "depart_time": dep_t,
                 "arrive_time": arr_t,
                 "duration_minutes": minutes,
-                # 经停/中转看 transCity（有中转城市才算出经停），跨天不算
-                "stops": 1 if (trans and trans.group(1).strip()) else 0,
+                # 经停/中转看航段数或 transCity，跨天不算
+                "stops": stops,
                 "airline": cls._airline_from_name(
-                    name.group(1) if name else "", flight_no),
+                    name.group(1) if name else "", codes[0]),
             }
 
         # ---- 2) 取 code → minPrice 价格表 ----
         prices: dict = {}
         for m in re.finditer(
-                r'"code"\s*:\s*"([A-Z0-9]{2,8})"[^{}]{0,200}?'
+                r'"code"\s*:\s*"([A-Z0-9]{2,8}(?:[/|,-][A-Z0-9]{2,8})*)"[^{}]{0,200}?'
                 r'"minPrice"\s*:\s*"?(\d{2,6})', data):
-            flight_no, pv = m.group(1), int(m.group(2))
+            code_norm = cls._normalize_flight_no(m.group(1))
+            pv = int(m.group(2))
             if not (100 <= pv <= 50000):
                 continue
-            cur = prices.get(flight_no)
+            cur = prices.get(code_norm)
             if cur is None or pv < cur:
-                prices[flight_no] = pv
+                prices[code_norm] = pv
 
         # ---- 3) JOIN：只有两边都有的航班才可信 ----
         flights = []
         for (flight_no, _dep_t), s in sched.items():
             pv = prices.get(flight_no)
+            if pv is None and "/" in flight_no:
+                # 少数中转记录的 code 仅写第一段航班号
+                pv = prices.get(flight_no.split("/", 1)[0])
             if pv is None:
                 continue
             flights.append({
@@ -463,13 +513,24 @@ class QunarCrawler(BaseCrawler):
         return flights
 
     @staticmethod
+    def _normalize_flight_no(code: str) -> str:
+        """把中转航班号里的分隔符统一成 /（与飞猪保持一致）。"""
+        parts = [p.strip().upper() for p in re.split(r"[/|,-]+", str(code or "")) if p.strip()]
+        return "/".join(parts)
+
+    @staticmethod
     def _pad_time(t: str) -> str:
-        """补成 HH:MM，接口偶尔给 H:MM 或 HHMM。"""
+        """补成 HH:MM，兼容 H:MM、HH:MM、HMM、HHMM。"""
         t = (t or "").strip()
-        if len(t) == 4 and t.isdigit():
-            return "0" + t[:1] + ":" + t[1:]
-        if len(t) == 5 and ":" not in t and t.isdigit():
-            return t[:2] + ":" + t[2:]
+        if not t:
+            return ""
+        m = re.match(r"^(\d{1,2}):(\d{2})$", t)
+        if m:
+            return f"{int(m.group(1)):02d}:{m.group(2)}"
+        if t.isdigit() and len(t) in (3, 4):
+            h, mm = int(t[:-2]), int(t[-2:])
+            if 0 <= h <= 23 and 0 <= mm <= 59:
+                return f"{h:02d}:{mm:02d}"
         return t
 
     @staticmethod
@@ -500,16 +561,22 @@ class QunarCrawler(BaseCrawler):
                     except Exception:
                         pv = 0
                     if 100 <= pv <= 50000:
-                        codes = bi.get("airCode") or []
-                        flight_no = str(node.get("code") or (codes[0] if codes else ""))
+                        codes = [str(c).strip() for c in (bi.get("airCode") or []) if str(c).strip()]
+                        if len(codes) > 1:
+                            flight_no = "/".join(codes)
+                        else:
+                            flight_no = cls._normalize_flight_no(
+                                str(node.get("code") or (codes[0] if codes else ""))
+                            )
                         names = bi.get("name") or []
                         airline = cls._airline_from_name(
-                            str(names[0]) if names else "", flight_no)
-                        dep_t = bi.get("depTime") or ""
-                        arr_t = bi.get("arrTime") or ""
+                            str(names[0]) if names else "", codes[0] if codes else flight_no)
+                        dep_t = cls._pad_time(bi.get("depTime") or "")
+                        arr_t = cls._pad_time(bi.get("arrTime") or "")
                         cross_days = 1 if "+" in str(bi.get("crossDayDesc") or "") else 0
                         minutes = resolve_duration(
                             dep_t, arr_t, parse_duration(bi.get("totalDuration")), cross_days)
+                        stops = max(len(codes) - 1, 1 if str(bi.get("transCity") or "").strip() else 0)
                         flights.append({
                             "price": float(pv),
                             "airline": airline,
@@ -517,7 +584,7 @@ class QunarCrawler(BaseCrawler):
                             "depart_time": dep_t,
                             "arrive_time": arr_t,
                             "duration_minutes": minutes,
-                            "stops": 1 if str(bi.get("transCity") or "").strip() else 0,
+                            "stops": stops,
                         })
                 for v in node.values():
                     if isinstance(v, (dict, list)):

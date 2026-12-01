@@ -23,15 +23,15 @@ class FlightPrice:
 
     @property
     def flight_key(self) -> str:
-        """跨平台识别"同一个航班"用的键：航班号 + 起飞时刻。
+        """跨平台识别"同一个航班"用的键：出发日期 + 航班号 + 起飞时刻。
 
         同一航班在不同平台航班号写法一致（中转航班段号顺序也一致），
-        而起飞时刻能区分同号航班一天多班的情况。
+        起飞时刻能区分同号航班一天多班，出发日期避免多日期监控时跨天误合并。
         """
         no = "".join(str(self.flight_no or "").upper().split())
         if not no:
             return ""
-        return f"{no}@{self.depart_time or ''}"
+        return f"{self.depart_date or ''}|{no}@{self.depart_time or ''}"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -44,8 +44,10 @@ class Route:
     to_code: str
     to_name: str
     dates: list
-    alert_threshold: float = 0      # 价格低于此值才推送；0 表示不启用价格筛选
-    max_duration_minutes: int = 0   # 只推送总行程时间低于此值的航班；0 表示不启用时长筛选
+    # None 表示继承全局 alert 配置；0（max_stops 为 -1）表示显式覆盖为不限
+    alert_threshold: Optional[float] = None
+    max_duration_minutes: Optional[int] = None
+    max_stops: Optional[int] = None
 
 
 def parse_duration(value) -> int:

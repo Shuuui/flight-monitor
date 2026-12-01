@@ -8,6 +8,8 @@
       → 3. 按航线/日期去抖，决定是否真的推送
 """
 import logging
+import urllib.parse
+from dataclasses import replace
 from typing import Iterable, List, Optional
 
 from .models import FlightPrice, Route
@@ -31,13 +33,52 @@ def _platform_rank(platform: str) -> int:
         return len(PLATFORM_PRIORITY)
 
 
+def _enrich_from_cluster(winner: FlightPrice, cluster: List[FlightPrice]) -> FlightPrice:
+    """若最低价胜出记录缺少时长/航司/起降时刻等元数据，从同簇其他平台补全。
+
+    防止某平台报价低但没给 duration_minutes，把同班次有完整时长的报价合并掉后，
+    自己又因为 duration_minutes=0 被时长过滤器整条误杀。
+    """
+    if len(cluster) <= 1:
+        return winner
+
+    donors = sorted(
+        (p for p in cluster if p is not winner),
+        key=lambda p: (p.price, _platform_rank(p.platform)),
+    )
+    updates = {}
+    if not winner.duration_minutes:
+        for d in donors:
+            if d.duration_minutes:
+                updates["duration_minutes"] = d.duration_minutes
+                if not winner.stops and d.stops:
+                    updates["stops"] = d.stops
+                break
+    if not winner.airline:
+        for d in donors:
+            if d.airline:
+                updates["airline"] = d.airline
+                break
+    if not winner.depart_time:
+        for d in donors:
+            if d.depart_time:
+                updates["depart_time"] = d.depart_time
+                break
+    if not winner.arrive_time:
+        for d in donors:
+            if d.arrive_time:
+                updates["arrive_time"] = d.arrive_time
+                break
+    return replace(winner, **updates) if updates else winner
+
+
 def dedupe_cross_platform(prices: Iterable[FlightPrice]) -> List[FlightPrice]:
     """同一航班在多个平台出现时只保留最低价，价格相同则飞猪优先。
 
-    归并键见 FlightPrice.flight_key（航班号 + 起飞时刻）；
+    归并键见 FlightPrice.flight_key（出发日期 + 航班号 + 起飞时刻）；
     平台没给航班号的报价无法判断是否同一班次，各自保留。
 
-    例外：同一个「航班号 + 起飞时刻」下如果出现时长明显不同的几条，
+    例外：同一个「出发日期 + 航班号 + 起飞时刻」下如果出现时长明显不同的几条，
     说明它们其实是不同行程（例如中转衔接到了第二天的航班），
     这时按「时长分组」各自归并，避免把便宜的错行程当成同班次、
     反而把真正达标的那条挤掉。
@@ -61,7 +102,7 @@ def dedupe_cross_platform(prices: Iterable[FlightPrice]) -> List[FlightPrice]:
                     winner = p
                 elif p.price == winner.price and _platform_rank(p.platform) < _platform_rank(winner.platform):
                     winner = p
-            best.append(winner)
+            best.append(_enrich_from_cluster(winner, cluster))
     return best + free
 
 
@@ -116,6 +157,21 @@ class Alerter:
         self.max_duration_minutes = max_duration_minutes
         self.max_stops = max_stops
 
+    def _effective_max_price(self, route: Route) -> float:
+        if route.alert_threshold is not None:
+            return float(route.alert_threshold)
+        return self.max_price
+
+    def _effective_max_duration(self, route: Route) -> int:
+        if route.max_duration_minutes is not None:
+            return int(route.max_duration_minutes)
+        return self.max_duration_minutes
+
+    def _effective_max_stops(self, route: Route) -> int:
+        if route.max_stops is not None:
+            return int(route.max_stops)
+        return self.max_stops
+
     # ---------- 主入口 ----------
     def check_and_alert(self, route: Route, prices: List[FlightPrice]):
         if not prices:
@@ -130,7 +186,7 @@ class Alerter:
         self._compare_platforms(route, prices)
         self._compare_dates(route, merged)
 
-        max_price = route.alert_threshold or self.max_price
+        max_price = self._effective_max_price(route)
         passed = self._filter(route, merged, max_price)
         if not passed:
             self.logger.info("[筛选] %s->%s 没有航班同时满足价格/时长条件",
@@ -141,8 +197,9 @@ class Alerter:
     # ---------- 筛选 ----------
     def _filter(self, route: Route, prices: List[FlightPrice],
                 max_price: float) -> List[FlightPrice]:
-        # 单条航线可以覆盖全局时长上限
-        max_dur = route.max_duration_minutes or self.max_duration_minutes
+        # 单条航线可以覆盖全局时长/经停上限（0 或 -1 表示明确不限）
+        max_dur = self._effective_max_duration(route)
+        max_stops = self._effective_max_stops(route)
         out: List[FlightPrice] = []
         for p in prices:
             if max_price and p.price >= max_price:
@@ -152,7 +209,7 @@ class Alerter:
                     continue  # 时长未知，无法确认是否达标，不推
                 if p.duration_minutes >= max_dur:
                     continue
-            if self.max_stops >= 0 and p.stops > self.max_stops:
+            if max_stops >= 0 and p.stops > max_stops:
                 continue
             out.append(p)
         out.sort(key=lambda x: (x.price, _platform_rank(x.platform)))
@@ -254,11 +311,12 @@ class Alerter:
                  f"¥{best.price:.0f} 起 · {len(flights)} 个航班达标{diff_txt}")
 
         conds = [f"价格 < ¥{max_price:.0f}" if max_price else "价格不限"]
-        max_dur = route.max_duration_minutes or self.max_duration_minutes
+        max_dur = self._effective_max_duration(route)
+        max_stops = self._effective_max_stops(route)
         if max_dur:
             conds.append(f"总时长 < {self._fmt_duration(max_dur)}")
-        if self.max_stops >= 0:
-            conds.append("直飞" if self.max_stops == 0 else f"经停 ≤ {self.max_stops} 次")
+        if max_stops >= 0:
+            conds.append("直飞" if max_stops == 0 else f"经停 ≤ {max_stops} 次")
 
         desp = (
             f"## 机票低价提醒\n\n"
@@ -296,13 +354,13 @@ class Alerter:
             ah, am = (int(x) for x in p.arrive_time.split(":"))
         except Exception:
             return ""
-        diff = (ah * 60 + am) - (dh * 60 + dm)
-        if diff <= 0:
-            diff += 24 * 60
-        # 时长已知就按「起飞时刻 + 时长」算出真实天数，否则按到达早于起飞推断
-        days = (dh * 60 + dm + p.duration_minutes) // (24 * 60) if p.duration_minutes else 0
-        if not p.duration_minutes and diff >= 24 * 60:
-            days = diff // (24 * 60)
+        dep_min = dh * 60 + dm
+        arr_min = ah * 60 + am
+        # 时长已知就按「起飞时刻 + 时长」算出真实天数，否则按到达不晚于起飞推断跨天
+        if p.duration_minutes:
+            days = (dep_min + p.duration_minutes) // (24 * 60)
+        else:
+            days = 1 if arr_min <= dep_min else 0
         return f"+{days}天" if days else ""
 
     @staticmethod
@@ -332,9 +390,11 @@ class Alerter:
                 "&cabin=0&platcode=518&frompage=HOME"
             )
         if platform == "qunar":
+            dep = urllib.parse.quote(route.from_name or route.from_code)
+            arr = urllib.parse.quote(route.to_name or route.to_code)
             return (
                 "https://touch.qunar.com/ncs/page/flightlist"
-                f"?depCity={route.from_name}&arrCity={route.to_name}"
+                f"?depCity={dep}&arrCity={arr}"
                 f"&goDate={date}&from=touch_index_search"
                 "&child=0&baby=0&cabinType=0"
             )

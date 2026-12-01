@@ -2,6 +2,7 @@
 import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from typing import List, Optional
 
 from .models import FlightPrice
@@ -51,7 +52,7 @@ class PriceStorage:
 
     @contextmanager
     def _conn(self):
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         try:
             yield conn
@@ -61,6 +62,11 @@ class PriceStorage:
 
     def _init_schema(self):
         with self._conn() as c:
+            try:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA synchronous=NORMAL")
+            except Exception:
+                pass
             c.executescript(SCHEMA)
             for table, column, decl in MIGRATIONS:
                 try:
@@ -73,23 +79,40 @@ class PriceStorage:
                     except Exception:
                         pass
 
+    @staticmethod
+    def _price_row(fp: FlightPrice) -> tuple:
+        return (
+            fp.platform, fp.from_city, fp.to_city, fp.depart_date, fp.price,
+            fp.airline, fp.flight_no, fp.depart_time, fp.arrive_time,
+            int(fp.duration_minutes or 0), int(fp.stops or 0),
+            fp.fetched_at, fp.extra,
+        )
+
+    _INSERT_SQL = """INSERT INTO flight_prices
+        (platform, from_city, to_city, depart_date, price,
+         airline, flight_no, depart_time, arrive_time,
+         duration_minutes, stops, fetched_at, extra)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+
     def save(self, fp: FlightPrice):
         with self._conn() as c:
-            c.execute(
-                """INSERT INTO flight_prices
-                (platform, from_city, to_city, depart_date, price,
-                 airline, flight_no, depart_time, arrive_time,
-                 duration_minutes, stops, fetched_at, extra)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (fp.platform, fp.from_city, fp.to_city, fp.depart_date, fp.price,
-                 fp.airline, fp.flight_no, fp.depart_time, fp.arrive_time,
-                 int(fp.duration_minutes or 0), int(fp.stops or 0),
-                 fp.fetched_at, fp.extra),
-            )
+            c.execute(self._INSERT_SQL, self._price_row(fp))
 
     def save_many(self, prices: List[FlightPrice]):
-        for p in prices:
-            self.save(p)
+        if not prices:
+            return
+        rows = [self._price_row(p) for p in prices]
+        with self._conn() as c:
+            c.executemany(self._INSERT_SQL, rows)
+
+    def cleanup_old_records(self, keep_days: int = 90) -> int:
+        """清理早于 keep_days 天的历史抓取记录，防止数据库无限增长。"""
+        if keep_days <= 0:
+            return 0
+        cutoff = (datetime.now() - timedelta(days=keep_days)).strftime("%Y-%m-%d %H:%M:%S")
+        with self._conn() as c:
+            cur = c.execute("DELETE FROM flight_prices WHERE fetched_at < ?", (cutoff,))
+            return cur.rowcount
 
     def last_lowest(self, from_city: str, to_city: str, depart_date: str,
                     platform: Optional[str] = None) -> Optional[sqlite3.Row]:
@@ -113,7 +136,6 @@ class PriceStorage:
             return float(row["last_price"]) if row else None
 
     def set_alert_state(self, route_key: str, price: float):
-        from datetime import datetime
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with self._conn() as c:
             c.execute(

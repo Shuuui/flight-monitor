@@ -9,10 +9,13 @@
 """
 import argparse
 import sys
+from datetime import date as date_cls
 from pathlib import Path
+from typing import Optional, Tuple
 
 import yaml
 
+from core.cities import resolve_city_name
 from core.logger import setup_logger
 from core.models import Route
 from core.storage import PriceStorage
@@ -29,26 +32,56 @@ def load_config(path: str) -> dict:
 
 def build_routes(cfg: dict):
     routes = []
-    alert_cfg = cfg.get("alert") or {}
     for r in cfg.get("routes", []):
+        # 单条航线只有显式配置时才覆盖全局 alert 条件（0/-1 表示明确不限），
+        # 未配置则保持 None 继承全局值。
+        threshold = (
+            float(r["alert_threshold"])
+            if "alert_threshold" in r and r["alert_threshold"] is not None
+            else None
+        )
+        max_dur = (
+            int(r["max_duration_minutes"])
+            if "max_duration_minutes" in r and r["max_duration_minutes"] is not None
+            else None
+        )
+        max_stops = (
+            int(r["max_stops"])
+            if "max_stops" in r and r["max_stops"] is not None
+            else None
+        )
         routes.append(Route(
             from_code=r["from"],
-            from_name=r.get("from_name", r["from"]),
+            from_name=resolve_city_name(r["from"], r.get("from_name", "")),
             to_code=r["to"],
-            to_name=r.get("to_name", r["to"]),
+            to_name=resolve_city_name(r["to"], r.get("to_name", "")),
             dates=list(r.get("dates", [])),
-            # 单条航线可以覆盖全局筛选条件
-            alert_threshold=float(
-                r.get("alert_threshold", alert_cfg.get("max_price", 0)) or 0),
-            max_duration_minutes=int(
-                r.get("max_duration_minutes",
-                      alert_cfg.get("max_duration_minutes", 0)) or 0),
+            alert_threshold=threshold,
+            max_duration_minutes=max_dur,
+            max_stops=max_stops,
         ))
     return routes
 
 
+def filter_active_dates(dates: list, today: Optional[str] = None) -> Tuple[list, list]:
+    """拆分未过期日期与已过期日期（格式 YYYY-MM-DD 按字典序比较）。"""
+    today_str = today or date_cls.today().isoformat()
+    active, expired = [], []
+    for d in dates:
+        ds = str(d).strip()
+        if not ds:
+            continue
+        if len(ds) == 10 and ds[4] == "-" and ds[7] == "-" and ds < today_str:
+            expired.append(ds)
+        else:
+            active.append(ds)
+    return active, expired
+
+
 def make_job(cfg: dict, logger, storage: PriceStorage, alerter: Alerter):
     crawler_cfg = cfg.get("crawler", {})
+    out_cfg = cfg.get("output") or {}
+    retention_days = int(out_cfg.get("retention_days", 90) or 0)
     platforms = cfg.get("platforms", ["ctrip", "fliggy", "tongcheng"])
     routes = build_routes(cfg)
 
@@ -63,12 +96,28 @@ def make_job(cfg: dict, logger, storage: PriceStorage, alerter: Alerter):
     def job():
         logger.info("===== 开始一轮抓取 =====")
         for route in routes:
+            active_dates, expired_dates = filter_active_dates(route.dates)
+            if expired_dates:
+                logger.info("[过期] %s->%s 跳过已过期日期: %s",
+                            route.from_name, route.to_name, ", ".join(expired_dates))
+            if not active_dates:
+                logger.info("[跳过] %s->%s 没有未过期的出发日期",
+                            route.from_name, route.to_name)
+                continue
             all_prices = []
             for c in crawlers:
-                prices = c.safe_fetch(route.from_code, route.to_code, route.dates)
+                prices = c.safe_fetch(
+                    route.from_code, route.to_code, active_dates,
+                    from_name=route.from_name, to_name=route.to_name,
+                )
                 storage.save_many(prices)
                 all_prices.extend(prices)
             alerter.check_and_alert(route, all_prices)
+        if retention_days > 0:
+            deleted = storage.cleanup_old_records(retention_days)
+            if deleted:
+                logger.info("[清理] 已清理 %d 条超过 %d 天的历史记录",
+                            deleted, retention_days)
         logger.info("===== 本轮抓取结束 =====")
 
     return job

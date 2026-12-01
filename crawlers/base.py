@@ -1,12 +1,10 @@
 """爬虫基类：Playwright 持久化上下文 + 反爬基础处理 + XHR拦截"""
 import os
-import re
-import json
 import random
 import time
 import logging
 from contextlib import contextmanager
-from typing import List, Optional, Callable
+from typing import List, Optional
 
 from playwright.sync_api import sync_playwright, BrowserContext, Page, Response
 
@@ -117,11 +115,21 @@ class BaseCrawler:
             self.logger.warning("[%s] 保存快照失败: %s", self.name, e)
 
     # ---------- XHR 拦截：通用工具 ----------
-    def attach_xhr_collector(self, page: Page, url_patterns: List[str]):
-        """监听匹配的 XHR/Fetch 响应，缓存其 JSON 文本。
+    _BINARY_CT_PREFIXES = ("image/", "font/", "video/", "audio/")
 
-        返回一个 list，调用方在抓取过程中读取它。
-        """
+    @classmethod
+    def _is_text_like_response(cls, resp: Response) -> bool:
+        ct = ((resp.headers or {}).get("content-type") or "").lower()
+        if not ct:
+            return True
+        if any(ct.startswith(p) for p in cls._BINARY_CT_PREFIXES):
+            return False
+        if "octet-stream" in ct or "text/css" in ct:
+            return False
+        return True
+
+    def attach_xhr_collector(self, page: Page, url_patterns: List[str]):
+        """监听匹配的 XHR/Fetch 响应，缓存其文本（保留兼容接口，推荐用 xhr_collector 上下文）。"""
         captured: list = []
 
         def on_response(resp: Response):
@@ -129,11 +137,8 @@ class BaseCrawler:
                 url = resp.url
                 if not any(p in url for p in url_patterns):
                     return
-                # 仅尝试 JSON
-                ct = (resp.headers or {}).get("content-type", "")
-                if "json" not in ct and not url.endswith(".json"):
-                    # 也允许文本，部分平台返回 application/javascript
-                    pass
+                if not self._is_text_like_response(resp):
+                    return
                 try:
                     text = resp.text()
                 except Exception:
@@ -145,49 +150,64 @@ class BaseCrawler:
         page.on("response", on_response)
         return captured
 
-    @staticmethod
-    def extract_prices_from_text(text: str) -> List[int]:
-        """从任意文本/JSON 字符串中抽取看起来像机票价格的数字。
+    @contextmanager
+    def xhr_collector(self, page: Page, url_patterns: List[str]):
+        """上下文管理器版 XHR 监听，退出时自动解绑，避免多日期循环下监听泄漏和响应串台。"""
+        captured: list = []
 
-        优先级：lowestPrice / salePrice / TotalPrice 等"含税总价"字段；
-        退一步再用 price / adultPrice / minPrice；
-        最后兜底从 ¥xxxx 文本里取。
-        """
-        prices: list = []
-        if not text:
-            return prices
-
-        # 第 1 档：明确的最低价/销售总价字段（最可信）
-        for m in re.finditer(
-            r'"(lowestPrice|salePrice|TotalPrice|displayPrice|cabinTotalPrice)"\s*:\s*"?(\d{3,5})',
-            text,
-        ):
+        def on_response(resp: Response):
             try:
-                prices.append(int(m.group(2)))
+                url = resp.url
+                if not any(p in url for p in url_patterns):
+                    return
+                if not self._is_text_like_response(resp):
+                    return
+                try:
+                    text = resp.text()
+                except Exception:
+                    return
+                captured.append({"url": url, "text": text})
             except Exception:
                 pass
-        if prices:
-            return [p for p in prices if 100 <= p <= 50000]
 
-        # 第 2 档：通用价格字段（飞猪 H5 里 price/totalPrice 可能是附加产品价，谨慎）
-        for m in re.finditer(
-            r'"(minPrice|adultPrice|Price)"\s*:\s*"?(\d{3,5})',
-            text,
-        ):
+        page.on("response", on_response)
+        try:
+            yield captured
+        finally:
             try:
-                prices.append(int(m.group(2)))
+                page.remove_listener("response", on_response)
             except Exception:
                 pass
-        if prices:
-            return [p for p in prices if 100 <= p <= 50000]
 
-        # 第 3 档：兜底，¥xxx 文本
-        for m in re.finditer(r"[¥￥]\s*(\d{3,5})", text):
-            prices.append(int(m.group(1)))
-        return [p for p in prices if 100 <= p <= 50000]
+    def wait_for_xhr(self, page: Page, captured: list,
+                     max_wait_ms: int = 12000, poll_ms: int = 500,
+                     settle_scrolls: int = 2, scroll_wait_ms: int = 800):
+        """等待目标 XHR 返回后做少量滚动收尾，避免固定死等十几秒。"""
+        waited = 0
+        scrolled_early = False
+        while waited < max_wait_ms and not captured:
+            page.wait_for_timeout(poll_ms)
+            waited += poll_ms
+            if not scrolled_early and waited >= 2500:
+                scrolled_early = True
+                try:
+                    page.mouse.wheel(0, 1200)
+                except Exception:
+                    pass
+
+        for _ in range(settle_scrolls):
+            prev_len = len(captured)
+            try:
+                page.mouse.wheel(0, 2000)
+            except Exception:
+                pass
+            page.wait_for_timeout(scroll_wait_ms)
+            if captured and len(captured) == prev_len:
+                break
 
     # ---------- 子类必须实现 ----------
-    def fetch(self, from_city: str, to_city: str, dates: List[str]) -> List[FlightPrice]:
+    def fetch(self, from_city: str, to_city: str, dates: List[str],
+              from_name: str = "", to_name: str = "") -> List[FlightPrice]:
         raise NotImplementedError
 
     def login_url(self) -> str:
@@ -195,11 +215,13 @@ class BaseCrawler:
         raise NotImplementedError
 
     # ---------- 公共调用入口 ----------
-    def safe_fetch(self, from_city: str, to_city: str, dates: List[str]) -> List[FlightPrice]:
+    def safe_fetch(self, from_city: str, to_city: str, dates: List[str],
+                   from_name: str = "", to_name: str = "") -> List[FlightPrice]:
         try:
             self.logger.info("[%s] 开始抓取 %s->%s 日期=%s",
                              self.name, from_city, to_city, dates)
-            results = self.fetch(from_city, to_city, dates) or []
+            results = self.fetch(from_city, to_city, dates,
+                                 from_name=from_name, to_name=to_name) or []
             self.logger.info("[%s] 抓取完成，得到 %d 条记录", self.name, len(results))
             return results
         except Exception as e:

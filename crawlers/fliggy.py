@@ -151,24 +151,31 @@ class FliggyCrawler(BaseCrawler):
         return s[:5]
 
     @classmethod
-    def _looks_like_real_price(cls, body: str) -> bool:
+    def _parse_valid_response(cls, body: str) -> tuple[Optional[dict], List[dict]]:
+        """一次性解析并校验 MTOP 响应，避免重复 json.loads 与 _parse_offers。"""
         if not body or "SUCCESS" not in body:
-            return False
+            return None, []
         try:
             obj = json.loads(body)
         except Exception:
-            return False
+            return None, []
         if "SUCCESS" not in str(obj.get("ret", "")):
-            return False
+            return None, []
         data = obj.get("data") or {}
-        if not data.get("success"):
-            return False
-        if data.get("emptyItemList"):
-            return False
-        return bool(cls._parse_offers(obj)) or bool(data.get("lowestPrice"))
+        if not data.get("success") or data.get("emptyItemList"):
+            return None, []
+        offers = cls._parse_offers(obj)
+        if offers or data.get("lowestPrice"):
+            return obj, offers
+        return None, []
 
-    def _one_attempt(self, depart_code, arrive_code, depart_date):
-        client = httpx.Client(
+    @classmethod
+    def _looks_like_real_price(cls, body: str) -> bool:
+        obj, _ = cls._parse_valid_response(body)
+        return obj is not None
+
+    def _new_client(self) -> httpx.Client:
+        return httpx.Client(
             headers={
                 "User-Agent": self._ua() or UA,
                 "Accept-Language": "zh-CN,zh;q=0.9",
@@ -180,6 +187,12 @@ class FliggyCrawler(BaseCrawler):
             timeout=25,
             follow_redirects=True,
         )
+
+    def _one_attempt(self, depart_code, arrive_code, depart_date,
+                     client: Optional[httpx.Client] = None):
+        owns_client = client is None
+        if owns_client:
+            client = self._new_client()
         try:
             data_obj = self._payload(depart_code, arrive_code, depart_date)
             last = ""
@@ -191,14 +204,15 @@ class FliggyCrawler(BaseCrawler):
                     # 网关 5xx / 连接抖动：等一会儿重试，不算风控
                     time.sleep(1.2)
                     continue
-                if self._looks_like_real_price(last):
-                    return True, json.loads(last), blocked
+                obj, offers = self._parse_valid_response(last)
+                if obj is not None:
+                    return True, obj, offers, blocked
                 if "NOT_SUPPORT" in last:
                     self._api_dead = True
                     self.logger.error(
                         "[fliggy] 接口 %s v%s 已被下线 (NOT_SUPPORT)，需重新逆向新版接口",
                         SEARCH_API, SEARCH_VER)
-                    return False, None, blocked
+                    return False, None, [], blocked
                 if "TOKEN_EMPTY" in last or "TOKEN_EXPIRED" in last or "令牌" in last:
                     time.sleep(0.4)
                     continue
@@ -210,80 +224,94 @@ class FliggyCrawler(BaseCrawler):
                             "[fliggy] 触发 MTOP 风控 (RGV587/x5sec)，本 IP 需冷却后再试")
                         break
                 time.sleep(1.0)
-            return False, None, blocked
+            return False, None, [], blocked
         except Exception as ex:
             self.logger.warning("[fliggy] 请求异常: %s", ex)
-            return False, None, False
+            return False, None, [], False
         finally:
-            client.close()
+            if owns_client:
+                client.close()
 
-    def _hoop(self, fc, tc, date) -> Optional[dict]:
+    def _hoop(self, fc, tc, date,
+              client: Optional[httpx.Client] = None) -> tuple[Optional[dict], List[dict], bool]:
         attempt = 0
         while True:
             attempt += 1
             if self.rate_limit:
                 self._rate_acquire()
-            ok, raw, blocked = self._one_attempt(fc, tc, date)
+            ok, raw, offers, blocked = self._one_attempt(fc, tc, date, client=client)
             if ok:
                 if self.rate_limit:
                     self._rate_record()
                 self.logger.info("[fliggy] %s 第 %d 圈拿到真实价格", date, attempt)
-                return raw
+                return raw, offers, False
             if self._api_dead:
                 # 接口已被业务下线，重试没有意义，整个爬虫停手。
-                return None
+                return None, [], False
             if blocked:
                 # 风控状态下继续重试只会加重封禁，直接放弃这一天。
                 self.logger.warning("[fliggy] %s 命中风控，跳过（本 IP 需冷却）", date)
-                return None
+                return None, [], True
             if self.max_attempts and attempt >= self.max_attempts:
                 self.logger.warning("[fliggy] %s 达到最大重试圈数 %d 仍未拿到价格",
                                      date, self.max_attempts)
-                return None
+                return None, [], False
             time.sleep(self.backoff_s)
 
-    def fetch(self, from_city: str, to_city: str, dates: List[str]) -> List[FlightPrice]:
+    def fetch(self, from_city: str, to_city: str, dates: List[str],
+              from_name: str = "", to_name: str = "") -> List[FlightPrice]:
         results: List[FlightPrice] = []
         fc, tc = from_city.upper(), to_city.upper()
-        for date in dates:
-            raw = self._hoop(fc, tc, date)
-            self._dump_raw(raw, f"fliggy_raw_{date}")
-            if raw is None:
-                self.logger.warning("[fliggy] %s 未拿到真实价格", date)
-                self._sleep()
-                continue
+        # 复用同一个 Client 保留 _m_h5_tk cookie，避免每个日期都多打一次 TOKEN_EMPTY 握手
+        with self._new_client() as client:
+            for idx, date in enumerate(dates):
+                if self._api_dead:
+                    break
+                raw, offers, blocked = self._hoop(fc, tc, date, client=client)
+                self._dump_raw(raw, f"fliggy_raw_{date}")
+                if self._api_dead:
+                    break
+                if blocked:
+                    # RGV587/x5sec 为整 IP 冷却，本轮剩余日期不再继续请求
+                    self.logger.warning("[fliggy] IP 级风控冷却中，终止本轮剩余日期抓取")
+                    break
+                if raw is None:
+                    self.logger.warning("[fliggy] %s 未拿到真实价格", date)
+                    if idx + 1 < len(dates):
+                        self._sleep()
+                    continue
 
-            offers = self._parse_offers(raw)
-            priced = [o for o in offers if o.get("price")]
-            if priced:
-                for o in priced:
-                    results.append(FlightPrice(
-                        platform=self.name,
-                        from_city=from_city, to_city=to_city,
-                        depart_date=date, price=float(o["price"]),
-                        airline=o.get("airline") or "",
-                        flight_no=o.get("flight_no") or "",
-                        depart_time=o.get("depart_time") or "",
-                        arrive_time=o.get("arrive_time") or "",
-                        duration_minutes=int(o.get("duration_minutes") or 0),
-                        stops=int(o.get("transfer_count") or 0),
-                    ))
-                best = self._lowest_offer(offers)
-                self.logger.info("[fliggy] %s 共 %d 个航班，最低 ¥%.0f (%s %s)",
-                                 date, len(priced), best["price"],
-                                 best.get("airline") or "",
-                                 best.get("flight_no") or "")
-            else:
-                lp = self._lowest_price_yuan(raw)
-                if lp:
-                    results.append(FlightPrice(
-                        platform=self.name, from_city=from_city, to_city=to_city,
-                        depart_date=date, price=lp,
-                    ))
-                    self.logger.info("[fliggy] %s 最低价 ¥%.0f (lowestPrice)", date, lp)
+                priced = [o for o in offers if o.get("price")]
+                if priced:
+                    for o in priced:
+                        results.append(FlightPrice(
+                            platform=self.name,
+                            from_city=from_city, to_city=to_city,
+                            depart_date=date, price=float(o["price"]),
+                            airline=o.get("airline") or "",
+                            flight_no=o.get("flight_no") or "",
+                            depart_time=o.get("depart_time") or "",
+                            arrive_time=o.get("arrive_time") or "",
+                            duration_minutes=int(o.get("duration_minutes") or 0),
+                            stops=int(o.get("transfer_count") or 0),
+                        ))
+                    best = self._lowest_offer(offers)
+                    self.logger.info("[fliggy] %s 共 %d 个航班，最低 ¥%.0f (%s %s)",
+                                     date, len(priced), best["price"],
+                                     best.get("airline") or "",
+                                     best.get("flight_no") or "")
                 else:
-                    self.logger.warning("[fliggy] %s 未解析到价格", date)
-            self._sleep()
+                    lp = self._lowest_price_yuan(raw)
+                    if lp:
+                        results.append(FlightPrice(
+                            platform=self.name, from_city=from_city, to_city=to_city,
+                            depart_date=date, price=lp,
+                        ))
+                        self.logger.info("[fliggy] %s 最低价 ¥%.0f (lowestPrice)", date, lp)
+                    else:
+                        self.logger.warning("[fliggy] %s 未解析到价格", date)
+                if idx + 1 < len(dates):
+                    self._sleep()
         return results
 
     @staticmethod

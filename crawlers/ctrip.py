@@ -9,8 +9,9 @@ import os
 import re
 import json
 import urllib.parse
-from typing import List
+from typing import List, Optional
 
+from core.cities import CITY_NAMES, resolve_city_name
 from core.models import FlightPrice
 from .base import BaseCrawler
 
@@ -31,43 +32,32 @@ class CtripCrawler(BaseCrawler):
         "flightListSearchForH5",
     ]
 
-    CITY_NAME = {
-        "SZX": "深圳", "KMG": "昆明", "PEK": "北京", "BJS": "北京",
-        "SHA": "上海", "PVG": "上海", "CAN": "广州", "HGH": "杭州",
-        "CTU": "成都", "XIY": "西安", "CKG": "重庆", "NKG": "南京",
-        "WUH": "武汉", "CSX": "长沙", "XMN": "厦门", "SYX": "三亚",
-        "HAK": "海口", "LJG": "丽江", "DLU": "大理", "JHG": "西双版纳",
-        "DIG": "香格里拉", "TCZ": "腾冲",
-        "FOC": "福州", "CGQ": "长春", "SHE": "沈阳", "HRB": "哈尔滨",
-        "TAO": "青岛", "DLC": "大连",
-    }
+    CITY_NAME = CITY_NAMES
 
     def login_url(self) -> str:
         return "https://m.ctrip.com/webapp/passenger/login"
 
-    def fetch(self, from_city: str, to_city: str, dates: List[str]) -> List[FlightPrice]:
+    def fetch(self, from_city: str, to_city: str, dates: List[str],
+              from_name: str = "", to_name: str = "") -> List[FlightPrice]:
         results: List[FlightPrice] = []
+        fc, tc = from_city.upper(), to_city.upper()
+        dep_name = resolve_city_name(fc, from_name)
+        arr_name = resolve_city_name(tc, to_name)
         with self.browser() as ctx:
             page = self.new_page(ctx)
-            for date in dates:
+            for idx, date in enumerate(dates):
                 url = self.URL_TPL.format(
-                    from_city=from_city.upper(),
-                    to_city=to_city.upper(),
-                    from_name=urllib.parse.quote(self.CITY_NAME.get(from_city.upper(), from_city)),
-                    to_name=urllib.parse.quote(self.CITY_NAME.get(to_city.upper(), to_city)),
+                    from_city=fc,
+                    to_city=tc,
+                    from_name=urllib.parse.quote(dep_name),
+                    to_name=urllib.parse.quote(arr_name),
                     date=date,
                 )
                 self.logger.info("[ctrip] GET %s", url)
-                captured = self.attach_xhr_collector(page, self.XHR_KEYS)
                 try:
-                    page.goto(url, wait_until="domcontentloaded")
-                    page.wait_for_timeout(8000)
-                    for _ in range(4):
-                        try:
-                            page.mouse.wheel(0, 2000)
-                        except Exception:
-                            pass
-                        page.wait_for_timeout(1200)
+                    with self.xhr_collector(page, self.XHR_KEYS) as captured:
+                        page.goto(url, wait_until="domcontentloaded")
+                        self.wait_for_xhr(page, captured)
 
                     price = self._pick_lowest(captured)
                     self._dump_xhr(captured, f"ctrip_xhr_{date}")
@@ -83,10 +73,11 @@ class CtripCrawler(BaseCrawler):
                         self._debug_snapshot(page, f"nopx_{date}")
                 except Exception as e:
                     self.logger.exception("[ctrip] %s 抓取异常: %s", date, e)
-                self._sleep()
+                if idx + 1 < len(dates):
+                    self._sleep()
         return results
 
-    def _pick_lowest(self, captured: list) -> float | None:
+    def _pick_lowest(self, captured: list) -> Optional[float]:
         prices: list = []
         for item in captured:
             prices.extend(self._extract_ctrip_prices(item.get("text", "")))
