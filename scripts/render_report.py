@@ -81,6 +81,9 @@ function draw(date){if(!ctx)return;var dd=TD[date]||{};
   var allTs=[],allV=[];ps.forEach(function(p){(dd[p]||[]).forEach(function(pt){allTs.push(pt.t);allV.push(pt.v)})});
   var tsU=allTs.filter(function(v,i,a){return a.indexOf(v)===i}).sort();
   var mn=Math.min.apply(null,allV),mx=Math.max.apply(null,allV),sp=mx-mn||1;
+  // 同一天价格往往只差几块，直接按极差画会把刻度挤成重复的"¥540¥540"，
+  // 所以上下各留一点余量，最小 5 元。
+  var pad=Math.max(sp*0.15,5);mn=Math.max(0,mn-pad);mx=mx+pad;sp=mx-mn;
   var t0=new Date(tsU[0]).getTime(),tN=new Date(tsU[tsU.length-1]).getTime(),tSp=tN-t0||1;
   function tx(ts){return PL+pw*(new Date(ts).getTime()-t0)/tSp}
   function ty(v){return PT+ph*(1-(v-mn)/sp)}
@@ -111,6 +114,27 @@ def e(s):
     return html_mod.escape(str(s))
 
 
+def _fmt_duration(minutes):
+    try:
+        m = int(minutes or 0)
+    except Exception:
+        return ""
+    if m <= 0:
+        return ""
+    h, mm = divmod(m, 60)
+    if h and mm:
+        return f"{h}小时{mm}分"
+    return f"{h}小时" if h else f"{mm}分"
+
+
+def _fmt_stops(stops):
+    try:
+        s = int(stops)
+    except Exception:
+        return ""
+    return "直飞" if s <= 0 else f"经停{s}次"
+
+
 def render(q, summary, trend):
     fn, fc = q["from"]["name"], q["from"]["code"]
     tn, tc = q["to"]["name"],   q["to"]["code"]
@@ -139,13 +163,19 @@ def render(q, summary, trend):
                 cells += f"<td>¥{pr:.0f}</td>"
         bc = PLATFORM_COLORS.get(s["best_platform"], "#888")
         bn = PLATFORM_NAMES.get(s["best_platform"], s["best_platform"])
+        dur = _fmt_duration(s.get("best_duration_minutes"))
+        stops = _fmt_stops(s.get("best_stops", 0))
+        meta = " · ".join(x for x in (dur, stops) if x)
+        meta_html = f"<br><span class='time'>{e(meta)}</span>" if meta else ""
+        cnt = s.get("flight_count") or 0
         rows_html.append(
             f"<tr>"
             f"<td><span class='{'tag-r' if is_r else 'tag-d'}'>{'回程' if is_r else '去程'}</span> {e(s['date'])}</td>"
             f"{cells}"
             f"<td class='best'>¥{s['min_price']:.0f}</td>"
-            f"<td>{e(s['best_flight'])}<br><span class='badge' style='background:{bc}'>{e(bn)}</span></td>"
+            f"<td>{e(s['best_flight'])}<br><span class='badge' style='background:{bc}'>{e(bn)}</span>{meta_html}</td>"
             f"<td class='time'>{e(s['best_depart_time'])}<br>→ {e(s['best_arrive_time'])}</td>"
+            f"<td class='time'>{cnt} 班</td>"
             f"</tr>"
         )
 
@@ -196,7 +226,7 @@ def render(q, summary, trend):
     <div class="card-title">📊 比价结果</div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>航线/日期</th>{ths}<th>最低价</th><th>最低价航班</th><th>起降时间</th></tr></thead>
+        <thead><tr><th>航线/日期</th>{ths}<th>最低价</th><th>最低价航班</th><th>起降时间</th><th>可选航班</th></tr></thead>
         <tbody>{''.join(rows_html)}</tbody>
       </table>
     </div>
@@ -209,7 +239,7 @@ def render(q, summary, trend):
     <canvas id="cv" height="250"></canvas>
     <div class="nodata" id="nd" style="display:none">暂无足够历史数据，随监控积累后将显示</div>
   </div>
-  <div class="footer">由 flight-price-monitor 自动生成 · {e(platform_desc)} · 以实际购票页面为准</div>
+  <div class="footer">由 flight-monitor 自动生成 · {e(platform_desc)} · 以实际购票页面为准</div>
 </div>
 <script>{js}</script>
 </body>

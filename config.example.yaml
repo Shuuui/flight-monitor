@@ -10,7 +10,9 @@ routes:
     to_name: 昆明
     dates:
       - "2026-09-25"
-    alert_threshold: 500        # 低于此价触发提醒（元，0 表示不启用）
+    # 可选：单条航线覆盖下面的 alert 全局条件
+    # alert_threshold: 500        # 价格低于此值才推送（元，0 表示不限）
+    # max_duration_minutes: 180   # 总行程时间低于此值才推送（分钟，0 表示不限）
 
   - from: KMG
     from_name: 昆明
@@ -18,20 +20,31 @@ routes:
     to_name: 深圳
     dates:
       - "2026-10-07"
-    alert_threshold: 1000
 
-# 监控的平台（可选: ctrip, fliggy, tongcheng, qunar）
+# 推送筛选条件（对全部航线生效，单条航线可覆盖）
+alert:
+  max_price: 600              # 只推送价格低于此值的航班（元，0 表示不限）
+  max_duration_minutes: 240   # 只推送总行程时间低于此值的航班（分钟，0 表示不限）
+  max_stops: -1               # 只推送经停不超过此次数的航班；0=只要直飞，-1=不限
+
+# 监控的平台（可选: fliggy, tongcheng, qunar, ctrip）
 # fliggy(飞猪) 为纯 httpx 逆向实现，无需浏览器
 # 注意: tuniu(途牛) 查价接口已改为登录态，实测仅返回 710114 请登录，不再推荐启用
 platforms:
-  - qunar
   - fliggy
+  - qunar
+  - tongcheng
 
-# 调度配置
+# 调度配置（两种模式二选一，配置了 times 时以 times 为准）
 schedule:
+  # 模式一：每天在固定时间点各抓一次并推送（推荐，最省请求、最不容易触发风控）
+  times:
+    - "09:00"
+    - "21:00"
+  # 模式二：按间隔反复抓取（适合积累价格走势数据）
   interval_minutes: 90        # 基础间隔（分钟）
-  jitter_minutes: 30            # 随机扰动，实际间隔在 [interval-jitter, interval+jitter]
-  run_on_start: true            # 启动时是否立即执行一次
+  jitter_minutes: 30          # 随机扰动，实际间隔在 [interval-jitter, interval+jitter]
+  run_on_start: false         # 启动时是否立即执行一次
 
 # 爬虫配置
 crawler:

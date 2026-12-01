@@ -34,7 +34,7 @@ class CtripCrawler(BaseCrawler):
     CITY_NAME = {
         "SZX": "深圳", "KMG": "昆明", "PEK": "北京", "BJS": "北京",
         "SHA": "上海", "PVG": "上海", "CAN": "广州", "HGH": "杭州",
-        "CTU": "成都", "SIA": "西安", "CKG": "重庆", "NKG": "南京",
+        "CTU": "成都", "XIY": "西安", "CKG": "重庆", "NKG": "南京",
         "WUH": "武汉", "CSX": "长沙", "XMN": "厦门", "SYX": "三亚",
         "HAK": "海口", "LJG": "丽江", "DLU": "大理", "JHG": "西双版纳",
         "DIG": "香格里拉", "TCZ": "腾冲",

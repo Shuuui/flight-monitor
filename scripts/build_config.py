@@ -12,7 +12,15 @@ def main():
     ap.add_argument("--dates", required=True)
     ap.add_argument("--return-dates", default="")
     ap.add_argument("--platforms", default="fliggy,qunar,tongcheng")
-    ap.add_argument("--threshold", type=int, default=0)
+    ap.add_argument("--threshold", type=int, default=0,
+                    help="价格上限（元），等价于 alert.max_price")
+    ap.add_argument("--max-duration-minutes", type=int, default=0,
+                    help="总行程时长上限（分钟），0 表示不限")
+    ap.add_argument("--max-stops", type=int, default=-1,
+                    help="经停次数上限，0=只要直飞，-1=不限")
+    ap.add_argument("--times", default="",
+                    help="每天抓取推送的时间点，逗号分隔，如 09:00,21:00；留空则按间隔")
+    ap.add_argument("--run-on-start", default="true")
     ap.add_argument("--serverchan-key", default="")
     ap.add_argument("--output", default="config.yaml")
     args = ap.parse_args()
@@ -46,12 +54,26 @@ def main():
 
     lines += ["", "platforms:"]
     lines += [f"  - {p}" for p in platforms]
+
     lines += [
         "",
-        "schedule:",
+        "alert:",
+        f"  max_price: {args.threshold}",
+        f"  max_duration_minutes: {args.max_duration_minutes}",
+        f"  max_stops: {args.max_stops}",
+    ]
+
+    times = [t.strip() for t in args.times.replace("，", ",").split(",") if t.strip()]
+    lines += ["", "schedule:"]
+    if times:
+        lines.append("  times:")
+        lines += [f'    - "{t}"' for t in times]
+    lines += [
         "  interval_minutes: 999",
         "  jitter_minutes: 0",
-        "  run_on_start: true",
+        f"  run_on_start: {'true' if args.run_on_start.lower() in ('1','true','yes') else 'false'}",
+    ]
+    lines += [
         "",
         "crawler:",
         "  headless: true",

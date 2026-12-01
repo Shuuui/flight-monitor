@@ -25,10 +25,13 @@
 
 ## 功能
 
-- **多平台比价**：同一航线同一天，各平台价格并列展示
+- **多平台比价**：同一航线同一天，抓全部航班（不只最低价），跨平台同航班合并取最低价
+- **飞猪优先**：同一航班在多个平台价格相同时，算飞猪的
+- **条件筛选**：可设价格上限、总行程时长上限、经停次数上限，只推达标的航班
 - **多日期对比**：一次配置多个出发日期，自动挑出最便宜那天
+- **定时推送**：可以配置每天固定时间点（如 09:00 / 21:00）抓一轮并推送，也可以按间隔跑
 - **历史入库**：SQLite 存储每轮价格，报告里画 7 天走势
-- **降价提醒**：Server酱推送到微信，含航线/日期/价格/平台/下单链接，带去抖
+- **降价提醒**：Server酱推送到微信，每条航线列出所有达标航班（价格/航班号/起降时间/时长/经停/平台），带去抖
 - **GitHub Actions 定时跑**：每天 4 次（北京时间 03:00 / 09:00 / 15:00 / 21:00），不用自己开服务器
 - **自动生成报告**：每轮抓完生成 HTML 报告并提交到 `docs/data/`
 
@@ -50,7 +53,9 @@
 
 5. **手动触发**：Actions → `Flight Price Monitor` → `Run workflow` → 填参数 → Run
 
-触发的参数包括 `from_code` / `from_name` / `to_code` / `to_name` / `depart_dates` / `return_dates` / `platforms` / `threshold`，都会传给 `scripts/build_config.py` 生成当次的 `config.yaml`。
+触发的参数包括 `from_code` / `from_name` / `to_code` / `to_name` / `depart_dates` / `return_dates` / `platforms` / `threshold`（价格上限）/ `max_duration_minutes`（时长上限）/ `max_stops`（经停上限），都会传给 `scripts/build_config.py` 生成当次的 `config.yaml`。
+
+Actions 里跑的是 `main.py --once`（跑一轮就退出），所以 `schedule.times` 对 Actions 不生效——**Actions 的触发时间由 `.github/workflows/monitor.yml` 里的 cron 决定**，想改时间点就改 cron（现在是每天 4 次：北京时间 03:00 / 09:00 / 15:00 / 21:00）。`schedule.times` 只在本地常驻运行时才有意义。
 
 ### 方式二：本地运行
 
@@ -103,7 +108,9 @@ routes:
     to_name: 昆明
     dates:
       - "2026-09-25"
-    alert_threshold: 500  # 低于此价触发提醒（元，0 = 不启用）
+    # 这两个是可选的单航线覆盖，不写就用下面全局 alert 里的值
+    alert_threshold: 500
+    max_duration_minutes: 200
 
   - from: KMG          # 回程单独写一条
     from_name: 昆明
@@ -115,6 +122,18 @@ routes:
 
 platforms: [fliggy, qunar, tongcheng]
 
+# 推送条件：三条都满足才推（0 / -1 表示不限）
+alert:
+  max_price: 600            # 价格上限（元）
+  max_duration_minutes: 240 # 总行程时长上限（分钟），含中转等待
+  max_stops: -1             # 经停次数上限：0=只要直飞，-1=不限
+
+schedule:
+  times: ["09:00", "21:00"] # 每天在这些时间点各抓一轮并推送
+  interval_minutes: 90      # 不配 times 时才用：按间隔跑
+  jitter_minutes: 30        # 间隔模式的随机扰动（分钟）
+  run_on_start: false       # 启动时是否立刻先跑一轮
+
 notifier:
   push_drop_min: 30    # 比上次推送价降 ≥ 30 元才再推
   push_rise_min: 50    # 涨 ≥ 50 元才再推
@@ -123,7 +142,11 @@ notifier:
     send_key: "SCTxxxxxxxxxx"
 ```
 
-其他可调项见 `config.example.yaml`，包括 `schedule.interval_minutes` / `schedule.jitter_minutes`（定时间隔与随机扰动）、`crawler.delay_min` / `delay_max`（请求间隔）、`output.db_path` / `log_path`。
+`schedule.times` 和 `schedule.interval_minutes` 两种模式互斥：配了 `times` 就按时间点跑（每个时间点抓一轮、推一次），忽略间隔；没配就按间隔跑。
+
+同一航班在不同平台都会报，推送前会按「航班号 + 起飞时间」合并，取最低价的那个平台的报价；价格一样时取飞猪。
+
+其他可调项见 `config.example.yaml`，包括 `crawler.delay_min` / `delay_max`（请求间隔）、`output.db_path` / `log_path`。
 
 ### 常用城市三字码
 

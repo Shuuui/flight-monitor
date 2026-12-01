@@ -1,4 +1,5 @@
 """数据模型"""
+import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from typing import Optional
@@ -10,13 +11,27 @@ class FlightPrice:
     from_city: str          # 出发地（三字码）
     to_city: str            # 目的地（三字码）
     depart_date: str        # YYYY-MM-DD
-    price: float            # 最低价（含税或裸价，视平台展示）
+    price: float            # 该航班在该平台的最低价（含税，元）
     airline: str = ""       # 航司
-    flight_no: str = ""     # 航班号
+    flight_no: str = ""     # 航班号（中转航班用 / 连接，如 3U6796/3U6619）
     depart_time: str = ""   # HH:MM
     arrive_time: str = ""   # HH:MM
+    duration_minutes: int = 0   # 总行程时间（分钟），0 表示平台未提供
+    stops: int = 0              # 经停/中转次数，0 表示直飞
     fetched_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     extra: str = ""         # 备用字段（JSON 字符串等）
+
+    @property
+    def flight_key(self) -> str:
+        """跨平台识别"同一个航班"用的键：航班号 + 起飞时刻。
+
+        同一航班在不同平台航班号写法一致（中转航班段号顺序也一致），
+        而起飞时刻能区分同号航班一天多班的情况。
+        """
+        no = "".join(str(self.flight_no or "").upper().split())
+        if not no:
+            return ""
+        return f"{no}@{self.depart_time or ''}"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -29,4 +44,59 @@ class Route:
     to_code: str
     to_name: str
     dates: list
-    alert_threshold: float = 0
+    alert_threshold: float = 0      # 价格低于此值才推送；0 表示不启用价格筛选
+    max_duration_minutes: int = 0   # 只推送总行程时间低于此值的航班；0 表示不启用时长筛选
+
+
+def parse_duration(value) -> int:
+    """把各平台五花八门的时长写法统一成分钟。
+
+    支持 "2h35m"（同程）、"2时15分"（去哪儿）、"2小时35分"、
+    "155"（飞猪，单位分钟）、"155分钟"、"1天2时"。
+    无法解析时返回 0。
+    """
+    if value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value) if value > 0 else 0
+    s = str(value).strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    total = 0
+    # 注意：这里不能用 \b —— 中文与数字之间不构成单词边界，
+    # "2时15分" 若用 \b 匹配会把时数漏掉，只剩 15 分。
+    m = re.search(r"(\d+)\s*(?:天|day)", s, re.I)
+    if m:
+        total += int(m.group(1)) * 24 * 60
+    m = re.search(r"(\d+)\s*(?:小时|时|h)", s, re.I)
+    if m:
+        total += int(m.group(1)) * 60
+    m = re.search(r"(\d+)\s*(?:分钟|分|m)", s, re.I)
+    if m:
+        total += int(m.group(1))
+    if total:
+        return total
+    # 兜底：HH:MM 或 "1:55"
+    m = re.search(r"(\d{1,2}):(\d{2})", s)
+    if m:
+        return int(m.group(1)) * 60 + int(m.group(2))
+    return 0
+
+
+def duration_from_times(depart_time: str, arrive_time: str, cross_days: int = 0) -> int:
+    """由起降 HH:MM 估算时长（跨天用 cross_days 修正）。
+
+    只在平台没给时长时兜底使用；解析失败返回 0。
+    """
+    dm = re.match(r"^(\d{1,2}):(\d{2})$", (depart_time or "").strip())
+    am = re.match(r"^(\d{1,2}):(\d{2})$", (arrive_time or "").strip())
+    if not (dm and am):
+        return 0
+    dep = int(dm.group(1)) * 60 + int(dm.group(2))
+    arr = int(am.group(1)) * 60 + int(am.group(2)) + cross_days * 24 * 60
+    diff = arr - dep
+    while diff <= 0:
+        diff += 24 * 60
+    return diff if diff < 3 * 24 * 60 else 0

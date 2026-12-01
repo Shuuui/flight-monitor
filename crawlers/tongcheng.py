@@ -11,7 +11,7 @@ import json
 import urllib.parse
 from typing import List
 
-from core.models import FlightPrice
+from core.models import FlightPrice, parse_duration, duration_from_times
 from .base import BaseCrawler
 
 
@@ -39,7 +39,7 @@ class TongchengCrawler(BaseCrawler):
     CITY_NAME = {
         "SZX": "深圳", "KMG": "昆明", "PEK": "北京", "BJS": "北京",
         "SHA": "上海", "PVG": "上海", "CAN": "广州", "HGH": "杭州",
-        "CTU": "成都", "SIA": "西安", "CKG": "重庆", "NKG": "南京",
+        "CTU": "成都", "XIY": "西安", "CKG": "重庆", "NKG": "南京",
         "WUH": "武汉", "CSX": "长沙", "XMN": "厦门", "SYX": "三亚",
         "HAK": "海口", "LJG": "丽江", "DLU": "大理", "JHG": "西双版纳",
         "DIG": "香格里拉", "TCZ": "腾冲",
@@ -73,31 +73,135 @@ class TongchengCrawler(BaseCrawler):
                             pass
                         page.wait_for_timeout(1200)
 
-                    price = self._pick_lowest(captured, page)
+                    flights = self._extract_flights(captured)
                     self._dump_xhr(captured, f"tongcheng_xhr_{date}")
-                    if price is not None:
-                        results.append(FlightPrice(
-                            platform=self.name,
-                            from_city=from_city, to_city=to_city,
-                            depart_date=date, price=price,
-                        ))
-                        self.logger.info("[tongcheng] %s 最低价 ¥%.0f", date, price)
+                    if flights:
+                        for f in flights:
+                            results.append(FlightPrice(
+                                platform=self.name,
+                                from_city=from_city, to_city=to_city,
+                                depart_date=date, price=f["price"],
+                                airline=f.get("airline") or "",
+                                flight_no=f.get("flight_no") or "",
+                                depart_time=f.get("depart_time") or "",
+                                arrive_time=f.get("arrive_time") or "",
+                                duration_minutes=f.get("duration_minutes") or 0,
+                                stops=f.get("stops") or 0,
+                            ))
+                        self.logger.info("[tongcheng] %s 共 %d 个航班，最低 ¥%.0f",
+                                         date, len(flights),
+                                         min(f["price"] for f in flights))
                     else:
-                        self.logger.warning("[tongcheng] %s 未解析到价格", date)
-                        self._debug_snapshot(page, f"nopx_{date}")
+                        # 拿不到逐航班数据时退回只取最低价
+                        prices: list = []
+                        for item in captured:
+                            prices.extend(self._extract_prices(item.get("text", "")))
+                        prices = [p for p in prices if 100 <= p <= 50000]
+                        if prices:
+                            results.append(FlightPrice(
+                                platform=self.name,
+                                from_city=from_city, to_city=to_city,
+                                depart_date=date, price=float(min(prices)),
+                            ))
+                            self.logger.info("[tongcheng] %s 最低价 ¥%.0f (仅总价)",
+                                             date, min(prices))
+                        else:
+                            self.logger.warning("[tongcheng] %s 未解析到价格", date)
+                            self._debug_snapshot(page, f"nopx_{date}")
                 except Exception as e:
                     self.logger.exception("[tongcheng] %s 抓取异常: %s", date, e)
                 self._sleep()
         return results
 
-    def _pick_lowest(self, captured: list, page) -> float | None:
-        prices: list = []
+    @classmethod
+    def _extract_flights(cls, captured: list) -> list:
+        """解析 book1/flights，逐航班返回 {price, flight_no, depart_time, ...}。
+
+        只采纳有余票（brs[].al != 0）的报价，避免无票占位价。
+        """
+        out: list = []
         for item in captured:
-            prices.extend(self._extract_prices(item.get("text", "")))
-        prices = [p for p in prices if 100 <= p <= 50000]
-        if prices:
-            return float(min(prices))
-        return None
+            obj = cls._load_json(item.get("text", ""))
+            if not isinstance(obj, dict):
+                continue
+            data = obj.get("data")
+            if not isinstance(data, dict):
+                continue
+            fl = data.get("fl")
+            if not isinstance(fl, list):
+                continue
+            for flt in fl:
+                if not isinstance(flt, dict):
+                    continue
+                dept = (flt.get("dst") or "").strip()
+                arr = (flt.get("ast") or "").strip()
+                dur = parse_duration(flt.get("td"))
+                if not dur:
+                    dur = duration_from_times(dept, arr)
+                no = (flt.get("fn") or "").strip()
+                airline = (flt.get("asn") or "").strip()
+                # 经停/中转：同程在本条记录上给 stopInfo / transferCity 时才算出经停，
+                # 纯直飞（即使跨天）不应误判。
+                stops = 0
+                if str(flt.get("transferCity") or "").strip():
+                    stops = 1
+                elif isinstance(flt.get("stopInfo"), dict) and flt["stopInfo"]:
+                    stops = 1
+                elif isinstance(flt.get("transInfo"), dict):
+                    tinfo = flt.get("transInfo") or {}
+                    if str(tinfo.get("transCity") or "").strip():
+                        stops = 1
+                cheapest = None
+                for policy in flt.get("lps") or []:
+                    if not isinstance(policy, dict):
+                        continue
+                    if not cls._has_ticket(policy.get("brs")):
+                        continue
+                    try:
+                        v = int(float(policy.get("atp")))
+                    except Exception:
+                        continue
+                    if not (100 <= v <= 50000):
+                        continue
+                    if cheapest is None or v < cheapest:
+                        cheapest = v
+                if cheapest is None:
+                    continue
+                out.append({
+                    "price": float(cheapest),
+                    "airline": airline,
+                    "flight_no": no,
+                    "depart_time": dept,
+                    "arrive_time": arr,
+                    "duration_minutes": dur,
+                    "stops": stops,
+                })
+        # 同航班号同起飞时刻只留最便宜的一条
+        best: dict = {}
+        for f in out:
+            key = (f["flight_no"], f["depart_time"])
+            cur = best.get(key)
+            if cur is None or f["price"] < cur["price"]:
+                best[key] = f
+        return list(best.values())
+
+    @staticmethod
+    def _load_json(text: str):
+        if not text:
+            return None
+        try:
+            return json.loads(text)
+        except Exception:
+            pass
+        # 响应里偶尔带 JSONP 包裹或前后杂字，退一步从第一个 { 开始解析
+        i = text.find("{")
+        if i < 0:
+            return None
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(text[i:])
+            return obj
+        except Exception:
+            return None
 
     @staticmethod
     def _extract_prices(text: str) -> list:

@@ -17,7 +17,7 @@ from core.logger import setup_logger
 from core.models import Route
 from core.storage import PriceStorage
 from core.alerter import Alerter
-from core.scheduler import run_scheduler
+from core.scheduler import run_scheduler, parse_times
 from core.notifier import build_notifier
 from crawlers import REGISTRY
 
@@ -29,6 +29,7 @@ def load_config(path: str) -> dict:
 
 def build_routes(cfg: dict):
     routes = []
+    alert_cfg = cfg.get("alert") or {}
     for r in cfg.get("routes", []):
         routes.append(Route(
             from_code=r["from"],
@@ -36,7 +37,12 @@ def build_routes(cfg: dict):
             to_code=r["to"],
             to_name=r.get("to_name", r["to"]),
             dates=list(r.get("dates", [])),
-            alert_threshold=float(r.get("alert_threshold", 0) or 0),
+            # 单条航线可以覆盖全局筛选条件
+            alert_threshold=float(
+                r.get("alert_threshold", alert_cfg.get("max_price", 0)) or 0),
+            max_duration_minutes=int(
+                r.get("max_duration_minutes",
+                      alert_cfg.get("max_duration_minutes", 0)) or 0),
         ))
     return routes
 
@@ -89,12 +95,16 @@ def main():
     if notifier:
         logger.info("已启用推送: %s", type(notifier).__name__)
     notify_cfg = cfg.get("notifier") or {}
+    alert_cfg = cfg.get("alert") or {}
     alerter = Alerter(
         logger,
         notifier=notifier,
         storage=storage,
         push_drop_min=float(notify_cfg.get("push_drop_min", 30)),
         push_rise_min=float(notify_cfg.get("push_rise_min", 50)),
+        max_price=float(alert_cfg.get("max_price", 0) or 0),
+        max_duration_minutes=int(alert_cfg.get("max_duration_minutes", 0) or 0),
+        max_stops=int(alert_cfg.get("max_stops", -1)),
     )
 
     # ---- 登录模式 ----
@@ -118,10 +128,15 @@ def main():
     interval = int(sched_cfg.get("interval_minutes", 30))
     jitter = int(sched_cfg.get("jitter_minutes", 0))
     run_on_start = bool(sched_cfg.get("run_on_start", True))
-    logger.info("启动定时调度，每 %d 分钟一次 (±%d 分钟随机扰动, 首次立即运行=%s)",
-                interval, jitter, run_on_start)
+    times = parse_times(sched_cfg.get("times"))
+    if times:
+        logger.info("启动每日定时调度，时间点：%s",
+                    "、".join(f"{h:02d}:{m:02d}" for h, m in times))
+    else:
+        logger.info("启动间隔调度，每 %d 分钟一次 (±%d 分钟随机扰动, 首次立即运行=%s)",
+                    interval, jitter, run_on_start)
     try:
-        run_scheduler(job, interval, run_on_start, jitter_minutes=jitter)
+        run_scheduler(job, interval, run_on_start, jitter_minutes=jitter, times=times)
     except (KeyboardInterrupt, SystemExit):
         logger.info("收到退出信号，停止监控")
 

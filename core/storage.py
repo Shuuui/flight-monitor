@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS flight_prices (
     flight_no   TEXT,
     depart_time TEXT,
     arrive_time TEXT,
+    duration_minutes INTEGER DEFAULT 0,
+    stops       INTEGER DEFAULT 0,
     fetched_at  TEXT NOT NULL,
     extra       TEXT
 );
@@ -33,6 +35,12 @@ CREATE TABLE IF NOT EXISTS alert_state (
     last_sent_at TEXT NOT NULL
 );
 """
+
+# 老库补列（CREATE TABLE IF NOT EXISTS 不会改动已存在的表）
+MIGRATIONS = [
+    ("flight_prices", "duration_minutes", "INTEGER DEFAULT 0"),
+    ("flight_prices", "stops", "INTEGER DEFAULT 0"),
+]
 
 
 class PriceStorage:
@@ -54,16 +62,28 @@ class PriceStorage:
     def _init_schema(self):
         with self._conn() as c:
             c.executescript(SCHEMA)
+            for table, column, decl in MIGRATIONS:
+                try:
+                    cols = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+                except Exception:
+                    continue
+                if column not in cols:
+                    try:
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+                    except Exception:
+                        pass
 
     def save(self, fp: FlightPrice):
         with self._conn() as c:
             c.execute(
                 """INSERT INTO flight_prices
                 (platform, from_city, to_city, depart_date, price,
-                 airline, flight_no, depart_time, arrive_time, fetched_at, extra)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                 airline, flight_no, depart_time, arrive_time,
+                 duration_minutes, stops, fetched_at, extra)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (fp.platform, fp.from_city, fp.to_city, fp.depart_date, fp.price,
                  fp.airline, fp.flight_no, fp.depart_time, fp.arrive_time,
+                 int(fp.duration_minutes or 0), int(fp.stops or 0),
                  fp.fetched_at, fp.extra),
             )
 

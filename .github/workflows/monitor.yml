@@ -35,9 +35,17 @@ on:
         required: false
         default: 'fliggy,qunar,tongcheng'
       threshold:
-        description: '低价提醒阈值（元）'
+        description: '价格上限（元），0=不限'
         required: false
         default: '0'
+      max_duration_minutes:
+        description: '总行程时长上限（分钟），0=不限'
+        required: false
+        default: '0'
+      max_stops:
+        description: '经停次数上限：0=只要直飞，-1=不限'
+        required: false
+        default: '-1'
 
 permissions:
   contents: write
@@ -73,6 +81,8 @@ jobs:
             --return-dates "${{ github.event.inputs.return_dates || '2026-10-06' }}" \
             --platforms "${{ github.event.inputs.platforms || 'fliggy,qunar,tongcheng' }}" \
             --threshold "${{ github.event.inputs.threshold || '0' }}" \
+            --max-duration-minutes "${{ github.event.inputs.max_duration_minutes || '0' }}" \
+            --max-stops "${{ github.event.inputs.max_stops || '-1' }}" \
             --serverchan-key "${{ secrets.SERVERCHAN_SEND_KEY }}" \
             --output config.yaml
 

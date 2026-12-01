@@ -24,7 +24,7 @@ from typing import List, Optional
 
 import httpx
 
-from core.models import FlightPrice
+from core.models import FlightPrice, parse_duration, duration_from_times
 from .base import BaseCrawler
 
 
@@ -43,7 +43,7 @@ class QunarCrawler(BaseCrawler):
     CITY_NAME = {
         "SZX": "深圳", "KMG": "昆明", "PEK": "北京", "BJS": "北京",
         "SHA": "上海", "PVG": "上海", "CAN": "广州", "HGH": "杭州",
-        "CTU": "成都", "SIA": "西安", "CKG": "重庆", "NKG": "南京",
+        "CTU": "成都", "XIY": "西安", "CKG": "重庆", "NKG": "南京",
         "WUH": "武汉", "CSX": "长沙", "XMN": "厦门", "SYX": "三亚",
         "HAK": "海口", "LJG": "丽江", "DLU": "大理", "JHG": "西双版纳",
         "DIG": "香格里拉", "TCZ": "腾冲",
@@ -111,36 +111,56 @@ class QunarCrawler(BaseCrawler):
         results: List[FlightPrice] = []
         for date in dates:
             try:
-                price = self._fetch_one(from_city, to_city, date)
+                flights = self._fetch_flights_one(from_city, to_city, date)
             except Exception as e:
                 self.logger.exception("[qunar] %s 抓取异常: %s", date, e)
-                price = None
-            if price is not None:
-                results.append(FlightPrice(
-                    platform=self.name,
-                    from_city=from_city, to_city=to_city,
-                    depart_date=date, price=price,
-                ))
-                self.logger.info("[qunar] %s 最低价 ¥%.0f", date, price)
+                flights = []
+            if flights:
+                for f in flights:
+                    results.append(FlightPrice(
+                        platform=self.name,
+                        from_city=from_city, to_city=to_city,
+                        depart_date=date, price=f["price"],
+                        airline=f.get("airline") or "",
+                        flight_no=f.get("flight_no") or "",
+                        depart_time=f.get("depart_time") or "",
+                        arrive_time=f.get("arrive_time") or "",
+                        duration_minutes=f.get("duration_minutes") or 0,
+                        stops=f.get("stops") or 0,
+                    ))
+                self.logger.info("[qunar] %s 共 %d 个航班，最低 ¥%.0f", date,
+                                 len(flights), min(f["price"] for f in flights))
             else:
                 self.logger.warning("[qunar] %s 未解析到价格", date)
             self._sleep()
         return results
 
-    def _fetch_one(self, from_city: str, to_city: str, date: str) -> Optional[float]:
-        """单日期抓取：优先 httpx，失败回退浏览器。"""
-        # 1) 优先 httpx（用缓存 token，省浏览器开销）
-        price = self._fetch_via_httpx(from_city, to_city, date)
-        if price is not None:
+    def _fetch_flights_one(self, from_city: str, to_city: str, date: str) -> list:
+        """单日期抓取：优先 httpx，失败回退浏览器，返回逐航班列表。"""
+        flights = self._flights_via_httpx(from_city, to_city, date)
+        if flights:
             self.logger.info("[qunar] httpx 命中，省去浏览器")
-            return price
-        # 2) httpx 失败（限流/无token/异常）→ 浏览器单条查
+            return flights
         self.logger.info("[qunar] httpx 未命中，回退浏览器")
-        return self._fetch_via_browser(from_city, to_city, date)
+        flights = self._flights_via_browser(from_city, to_city, date)
+        if flights:
+            return flights
+        # 浏览器可能只拦到请求、刷到了新 token 但没等到响应；
+        # 再拿这个新鲜 token 走一次 httpx，通常就能命中。
+        flights = self._flights_via_httpx(from_city, to_city, date)
+        if flights:
+            self.logger.info("[qunar] 用浏览器刷新的 token 补抓成功")
+        return flights
 
-    # ==================== httpx 续航 ====================
-    def _fetch_via_httpx(self, from_city: str, to_city: str, date: str) -> Optional[float]:
-        """用缓存 token 直接 httpx POST，返回价格或 None。"""
+    def _flights_via_httpx(self, from_city: str, to_city: str, date: str) -> list:
+        text = self._post_token_api(from_city, to_city, date, tag_prefix="httpx")
+        if not text:
+            return []
+        return self._extract_qunar_flights(text)
+
+    def _post_token_api(self, from_city: str, to_city: str, date: str,
+                        tag_prefix: str = "httpx") -> Optional[str]:
+        """用缓存 token 请求 touchInnerList，返回原始响应文本（风控返回 None）。"""
         token = self._load_token()
         if not token:
             return None
@@ -184,18 +204,12 @@ class QunarCrawler(BaseCrawler):
             return None
 
         text = r.text
-        self._dump_raw_text(text, f"httpx_{from_name}_{to_name}_{date}")
+        self._dump_raw_text(text, f"{tag_prefix}_{from_name}_{to_name}_{date}")
 
         if self._is_risk_text(text):
             self.logger.warning("[qunar] httpx 命中风控(1999)，可能是限流或token过期")
             return None
-
-        prices = self._extract_qunar_prices(text)
-        if not prices:
-            self.logger.warning("[qunar] httpx 响应无价格，len=%d", len(text))
-            return None
-        self.logger.info("[qunar] httpx 提取价格列表: %s", sorted(set(prices)))
-        return float(min(prices))
+        return text
 
     @staticmethod
     def _is_risk_text(text: str) -> bool:
@@ -211,13 +225,13 @@ class QunarCrawler(BaseCrawler):
         return False
 
     # ==================== 浏览器单条查（兜底 + 刷新 token） ====================
-    def _fetch_via_browser(self, from_city: str, to_city: str, date: str) -> Optional[float]:
-        """浏览器跑一次页面：拦请求刷新 token + 解析响应拿价。
+    def _flights_via_browser(self, from_city: str, to_city: str, date: str) -> list:
+        """浏览器跑一次页面：拦请求刷新 token + 解析响应拿逐航班价格。
 
         一次浏览器调用同时完成三件事：
         1. 拦截 touchInnerList 请求，存 token（headers+cookies+body模板含 Bella）
-        2. 拦截响应，解析价格
-        3. 返回价格
+        2. 拦截响应，解析逐航班价格
+        3. 返回航班列表
         """
         from_name = self.CITY_NAME.get(from_city.upper(), from_city)
         to_name = self.CITY_NAME.get(to_city.upper(), to_city)
@@ -286,14 +300,14 @@ class QunarCrawler(BaseCrawler):
             self._save_token(snap)
             self.logger.info("[qunar] token 已刷新，有效期 %dh", self.TOKEN_TTL_S // 3600)
 
-        # 解析响应价格
+        # 解析响应
         if snap["response_text"]:
             self._dump_raw_text(snap["response_text"], f"browser_{from_name}_{to_name}_{date}")
-            prices = self._extract_qunar_prices(snap["response_text"])
-            if prices:
-                self.logger.info("[qunar] 浏览器提取价格列表: %s", sorted(set(prices)))
-                return float(min(prices))
-        return None
+            flights = self._extract_qunar_flights(snap["response_text"])
+            if flights:
+                self.logger.info("[qunar] 浏览器解析到 %d 个航班", len(flights))
+                return flights
+        return []
 
     # ==================== token 持久化 ====================
     @property
@@ -341,87 +355,183 @@ class QunarCrawler(BaseCrawler):
 
     # ==================== 价格解析 ====================
     @staticmethod
-    def _extract_qunar_prices(text: str) -> list:
-        """解析 touchInnerList JSON，提取航班最低价。
-
-        去哪儿接口 data 字段是字符串化的 JSON（引号被转义为 \\"）。
-        实测只有 minPrice 字段可信（航班最低价，与 DOM 渲染价一致）；
-        totalPrice 字段含非价格数据（如 "127b"、4、42 等编码/附加费），
-        不可作为价格候选。
-
-        解析优先级：
-        1) json.loads 全量解析 data 字符串，递归取 minPrice
-        2) 兜底正则（兼容转义引号 \\" 形式）只取 minPrice
-        """
+    def _qunar_data(text: str):
+        """取出 data 字段（可能是 dict，也可能是被服务端截断的字符串）。"""
         if not text:
-            return []
+            return None
         try:
             obj = json.loads(text)
         except Exception:
-            return QunarCrawler._regex_extract_prices(text)
-
+            return None
+        if not isinstance(obj, dict):
+            return None
         data = obj.get("data")
         if isinstance(data, str):
             try:
-                data = json.loads(data)
+                return json.loads(data)
             except Exception:
-                return QunarCrawler._regex_extract_prices(text)
-        if not isinstance(data, dict):
-            return QunarCrawler._regex_extract_prices(text)
+                return data          # 解析失败就当乱字符串，交给正则处理
+        return data if isinstance(data, dict) else None
 
-        prices: list = []
+    @classmethod
+    def _extract_qunar_flights(cls, text: str) -> list:
+        """逐航班解析 touchInnerList，返回 [{price, flight_no, ...}]。
 
-        # 1) 顶层 minPrice（最可信，实测与 DOM 渲染价一致）
-        v = data.get("minPrice")
-        try:
-            iv = int(float(v))
-            if 100 <= iv <= 50000:
-                prices.append(iv)
-        except Exception:
-            pass
-        if prices:
-            return prices
+        实测该接口的 data 是个「半截 JSON + 尾部混淆 JS」的字符串，
+        整体 json.loads 会失败，所以只能用正则在原文上切。
 
-        # 2) 递归遍历航班节点，只取 minPrice（totalPrice 含非价格数据）
-        def scan(node):
-            if isinstance(node, dict):
-                v = node.get("minPrice")
-                if v is not None:
-                    try:
-                        iv = int(float(v))
-                        if 100 <= iv <= 50000:
-                            prices.append(iv)
-                    except Exception:
-                        pass
-                for v in node.values():
-                    if isinstance(v, (dict, list)):
-                        scan(v)
-            elif isinstance(node, list):
-                for v in node:
-                    scan(v)
+        data 里有两类互补的片段，必须分别提取再按航班号 JOIN：
+        1. `"binfo":{...}` —— 航班时刻表（airCode/depTime/arrTime/name/
+           totalDuration/transCity），完整但不含价格；
+        2. `"code":"8L9890",...,"minPrice":"540"` —— 价格，但没有时刻。
+           它出现在 binfo 之外，位置不固定，且**早于**所有 binfo 出现。
+        早期实现按「binfo 窗口内找 minPrice」配对，结果时刻和价格错位，
+        航班号也对不上（把所有价格都配到了窗口里出现的第一个航班号上）。
+        """
+        data = cls._qunar_data(text)
+        if isinstance(data, dict):
+            # 正常 JSON 的情况（少数时段/接口会返回完整对象）
+            return cls._flights_from_dict(data)
+        if not isinstance(data, str) or '"binfo"' not in data:
+            return []
 
-        scan(data)
-        if prices:
-            return prices
+        # ---- 1) 从完整 binfo 记录里取时刻表 ----
+        marks = [m.start() for m in re.finditer(r'"binfo"\s*:\s*\{', data)]
+        sched: dict = {}
+        for idx, start in enumerate(marks):
+            end = marks[idx + 1] if idx + 1 < len(marks) else len(data)
+            win = data[start:end]
+            # 同一航班会出现两份，前面那份字段被截断，用完整性判据筛掉
+            if '"totalDuration"' not in win or '"name":[' not in win:
+                continue
+            air = re.search(r'"airCode"\s*:\s*\[\s*"([A-Z0-9]{2,8})"', win)
+            dep = re.search(r'"depTime"\s*:\s*"(\d{1,2}:\d{2})"', win)
+            arr = re.search(r'"arrTime"\s*:\s*"(\d{1,2}:\d{2})"', win)
+            dur = re.search(r'"totalDuration"\s*:\s*"([^"]+)"', win)
+            cross = re.search(r'"crossDayDesc"\s*:\s*"([^"]*)"', win)
+            name = re.search(r'"name"\s*:\s*\[\s*"([^"]*)"', win)
+            trans = re.search(r'"transCity"\s*:\s*"([^"]*)"', win)
+            if not (air and dep and arr):
+                continue
+            flight_no = air.group(1)
+            dep_t = cls._pad_time(dep.group(1))
+            if (flight_no, dep_t) in sched:
+                continue            # 同航班同起飞时刻只留首次（完整）那条
+            arr_t = cls._pad_time(arr.group(1))
+            cross_days = 1 if (cross and "+" in cross.group(1)) else 0
+            minutes = parse_duration(dur.group(1)) if dur else 0
+            if not minutes:
+                minutes = duration_from_times(dep_t, arr_t, cross_days)
+            sched[(flight_no, dep_t)] = {
+                "depart_time": dep_t,
+                "arrive_time": arr_t,
+                "duration_minutes": minutes,
+                # 经停/中转看 transCity（有中转城市才算出经停），跨天不算
+                "stops": 1 if (trans and trans.group(1).strip()) else 0,
+                "airline": cls._airline_from_name(
+                    name.group(1) if name else "", flight_no),
+            }
 
-        # 3) 兜底正则
-        return QunarCrawler._regex_extract_prices(text)
+        # ---- 2) 取 code → minPrice 价格表 ----
+        prices: dict = {}
+        for m in re.finditer(
+                r'"code"\s*:\s*"([A-Z0-9]{2,8})"[^{}]{0,200}?'
+                r'"minPrice"\s*:\s*"?(\d{2,6})', data):
+            flight_no, pv = m.group(1), int(m.group(2))
+            if not (100 <= pv <= 50000):
+                continue
+            cur = prices.get(flight_no)
+            if cur is None or pv < cur:
+                prices[flight_no] = pv
+
+        # ---- 3) JOIN：只有两边都有的航班才可信 ----
+        flights = []
+        for (flight_no, _dep_t), s in sched.items():
+            pv = prices.get(flight_no)
+            if pv is None:
+                continue
+            flights.append({
+                "price": float(pv),
+                "airline": s["airline"],
+                "flight_no": flight_no,
+                "depart_time": s["depart_time"],
+                "arrive_time": s["arrive_time"],
+                "duration_minutes": s["duration_minutes"],
+                "stops": s["stops"],
+            })
+        return flights
 
     @staticmethod
-    def _regex_extract_prices(text: str) -> list:
-        """正则兜底：只取 minPrice，要求值后跟引号闭合（排除 "127b" 等非数字值）。
+    def _pad_time(t: str) -> str:
+        """补成 HH:MM，接口偶尔给 H:MM 或 HHMM。"""
+        t = (t or "").strip()
+        if len(t) == 4 and t.isdigit():
+            return "0" + t[:1] + ":" + t[1:]
+        if len(t) == 5 and ":" not in t and t.isdigit():
+            return t[:2] + ":" + t[2:]
+        return t
 
-        实测 totalPrice 字段含 "127b"、"4" 等非价格数据，
-        故正则只匹配 minPrice 且要求数字后紧跟引号。
-        """
-        prices: list = []
-        # minPrice":"910" 或 minPrice\":\"910\"  要求数字后有引号闭合
-        for m in re.finditer(
-            r'minPrice\\?["\']\s*:\s*\\?["\'](\d{3,5})\\?["\']',
-            text,
-        ):
-            try:
-                prices.append(int(m.group(1)))
-            except Exception:
-                pass
-        return [p for p in prices if 100 <= p <= 50000]
+    @staticmethod
+    def _airline_from_name(name: str, flight_no: str) -> str:
+        """从 binfo.name[0]（如 "新海航｜祥鹏航空8L9890"）里剥出航司名。"""
+        if not name:
+            return ""
+        text = name
+        if flight_no:
+            text = text.replace(flight_no, "")
+        # 平台会在航司前加"新海航｜/海航｜"这类集团前缀，取最后一段
+        for sep in ("｜", "|"):
+            if sep in text:
+                text = text.split(sep)[-1]
+        return text.strip()
+
+    @classmethod
+    def _flights_from_dict(cls, data: dict) -> list:
+        """data 是正常 dict 时，递归找含 binfo + minPrice 的节点。"""
+        flights: list = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                bi = node.get("binfo")
+                if isinstance(bi, dict) and "minPrice" in node:
+                    try:
+                        pv = int(float(node.get("minPrice")))
+                    except Exception:
+                        pv = 0
+                    if 100 <= pv <= 50000:
+                        codes = bi.get("airCode") or []
+                        flight_no = str(node.get("code") or (codes[0] if codes else ""))
+                        names = bi.get("name") or []
+                        airline = cls._airline_from_name(
+                            str(names[0]) if names else "", flight_no)
+                        dep_t = bi.get("depTime") or ""
+                        arr_t = bi.get("arrTime") or ""
+                        cross_days = 1 if "+" in str(bi.get("crossDayDesc") or "") else 0
+                        minutes = parse_duration(bi.get("totalDuration"))
+                        if not minutes:
+                            minutes = duration_from_times(dep_t, arr_t, cross_days)
+                        flights.append({
+                            "price": float(pv),
+                            "airline": airline,
+                            "flight_no": flight_no,
+                            "depart_time": dep_t,
+                            "arrive_time": arr_t,
+                            "duration_minutes": minutes,
+                            "stops": 1 if str(bi.get("transCity") or "").strip() else 0,
+                        })
+                for v in node.values():
+                    if isinstance(v, (dict, list)):
+                        walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+
+        walk(data)
+        # 同一航班在响应里会出现两份（截断版 + 完整版），按航班号+起飞时刻去重
+        best: dict = {}
+        for f in flights:
+            key = (f["flight_no"], f["depart_time"])
+            cur = best.get(key)
+            if cur is None or f["price"] < cur["price"]:
+                best[key] = f
+        return list(best.values())

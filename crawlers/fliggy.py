@@ -34,7 +34,7 @@ from typing import Any, List, Optional
 
 import httpx
 
-from core.models import FlightPrice
+from core.models import FlightPrice, parse_duration, duration_from_times
 from .base import BaseCrawler
 
 UA = (
@@ -254,19 +254,24 @@ class FliggyCrawler(BaseCrawler):
                 continue
 
             offers = self._parse_offers(raw)
-            best = self._lowest_offer(offers)
-            if best is not None and best.get("price"):
-                results.append(FlightPrice(
-                    platform=self.name,
-                    from_city=from_city, to_city=to_city,
-                    depart_date=date, price=float(best["price"]),
-                    airline=best.get("airline") or "",
-                    flight_no=best.get("flight_no") or "",
-                    depart_time=best.get("depart_time") or "",
-                    arrive_time=best.get("arrive_time") or "",
-                ))
-                self.logger.info("[fliggy] %s 最低价 ¥%.0f (%s %s)",
-                                 date, best["price"], best.get("airline") or "",
+            priced = [o for o in offers if o.get("price")]
+            if priced:
+                for o in priced:
+                    results.append(FlightPrice(
+                        platform=self.name,
+                        from_city=from_city, to_city=to_city,
+                        depart_date=date, price=float(o["price"]),
+                        airline=o.get("airline") or "",
+                        flight_no=o.get("flight_no") or "",
+                        depart_time=o.get("depart_time") or "",
+                        arrive_time=o.get("arrive_time") or "",
+                        duration_minutes=int(o.get("duration_minutes") or 0),
+                        stops=int(o.get("transfer_count") or 0),
+                    ))
+                best = self._lowest_offer(offers)
+                self.logger.info("[fliggy] %s 共 %d 个航班，最低 ¥%.0f (%s %s)",
+                                 date, len(priced), best["price"],
+                                 best.get("airline") or "",
                                  best.get("flight_no") or "")
             else:
                 lp = self._lowest_price_yuan(raw)
@@ -345,13 +350,21 @@ class FliggyCrawler(BaseCrawler):
                 airline = ""
                 if segs:
                     airline = segs[0].get("marketingAirlineName") or ""
+                stops = fi.get("transferCount")
+                if stops is None:
+                    stops = fi.get("stopQuantity") or 0
+                duration = parse_duration(fi.get("duration"))
+                if not duration:
+                    duration = duration_from_times(
+                        cls._hm(fi.get("depTime")), cls._hm(fi.get("arrTime")))
                 collected.append({
                     "airline": airline,
                     "flight_no": flight_no,
                     "depart_time": cls._hm(fi.get("depTime")),
                     "arrive_time": cls._hm(fi.get("arrTime")),
                     "price": price,                       # 原值，稍后统一换算
-                    "transfer_count": fi.get("transferCount") or 0,
+                    "transfer_count": stops,
+                    "duration_minutes": duration,
                 })
 
         scale = cls._price_scale(raw_prices, cls._lowest_price_yuan(raw))
