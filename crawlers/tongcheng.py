@@ -11,7 +11,7 @@ import json
 import urllib.parse
 from typing import List
 
-from core.models import FlightPrice, parse_duration, duration_from_times
+from core.models import FlightPrice, parse_duration, resolve_duration
 from .base import BaseCrawler
 
 
@@ -43,6 +43,8 @@ class TongchengCrawler(BaseCrawler):
         "WUH": "武汉", "CSX": "长沙", "XMN": "厦门", "SYX": "三亚",
         "HAK": "海口", "LJG": "丽江", "DLU": "大理", "JHG": "西双版纳",
         "DIG": "香格里拉", "TCZ": "腾冲",
+        "FOC": "福州", "CGQ": "长春", "SHE": "沈阳", "HRB": "哈尔滨",
+        "TAO": "青岛", "DLC": "大连",
     }
 
     def login_url(self) -> str:
@@ -135,9 +137,7 @@ class TongchengCrawler(BaseCrawler):
                     continue
                 dept = (flt.get("dst") or "").strip()
                 arr = (flt.get("ast") or "").strip()
-                dur = parse_duration(flt.get("td"))
-                if not dur:
-                    dur = duration_from_times(dept, arr)
+                dur = resolve_duration(dept, arr, parse_duration(flt.get("td")))
                 no = (flt.get("fn") or "").strip()
                 airline = (flt.get("asn") or "").strip()
                 # 经停/中转：同程在本条记录上给 stopInfo / transferCity 时才算出经停，

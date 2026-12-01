@@ -100,3 +100,30 @@ def duration_from_times(depart_time: str, arrive_time: str, cross_days: int = 0)
     while diff <= 0:
         diff += 24 * 60
     return diff if diff < 3 * 24 * 60 else 0
+
+
+# 各平台对时长的取整差异在这个范围内视为一致
+DURATION_TOLERANCE_MINUTES = 15
+
+
+def resolve_duration(depart_time: str, arrive_time: str,
+                     given_minutes: int, cross_days: int = 0) -> int:
+    """校验平台给的时长，必要时用起降时刻纠正。
+
+    起降时刻在响应里总是自洽的，由它反推的分钟数是**下界**
+    （真实跨天次数未知时只会少算、不会多算）。所以：
+
+    - 平台值 ≥ 下界 → 可信（多出来的是真正的隔夜/中转时间），保留平台值；
+    - 平台值 < 下界 → 物理上不可能，说明这个时长串到了别的航班头上
+      （去哪儿被打散的响应里实测出现过），改用起降时刻推算。
+
+    两边都拿不到时返回 0。
+    """
+    by_clock = duration_from_times(depart_time, arrive_time, cross_days)
+    if not given_minutes:
+        return by_clock
+    if not by_clock:
+        return given_minutes
+    if given_minutes + DURATION_TOLERANCE_MINUTES < by_clock:
+        return by_clock
+    return given_minutes

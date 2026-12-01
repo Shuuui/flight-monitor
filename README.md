@@ -157,6 +157,8 @@ notifier:
 | 杭州 | HGH | 西安 | XIY | 昆明 | KMG |
 | 泸州 | LZO | 厦门 | XMN | 武汉 | WUH |
 | 南京 | NKG | 贵阳 | KWE | 三亚 | SYX |
+| 福州 | FOC | 长春 | CGQ | 哈尔滨 | HRB |
+| 沈阳 | SHE | 青岛 | TAO | 大连 | DLC |
 
 ## 项目结构
 

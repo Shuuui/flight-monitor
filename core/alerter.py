@@ -34,25 +34,63 @@ def _platform_rank(platform: str) -> int:
 def dedupe_cross_platform(prices: Iterable[FlightPrice]) -> List[FlightPrice]:
     """同一航班在多个平台出现时只保留最低价，价格相同则飞猪优先。
 
-    归并键见 FlightPrice.flight_key（航班号 + 起飞时刻）;
+    归并键见 FlightPrice.flight_key（航班号 + 起飞时刻）；
     平台没给航班号的报价无法判断是否同一班次，各自保留。
+
+    例外：同一个「航班号 + 起飞时刻」下如果出现时长明显不同的几条，
+    说明它们其实是不同行程（例如中转衔接到了第二天的航班），
+    这时按「时长分组」各自归并，避免把便宜的错行程当成同班次、
+    反而把真正达标的那条挤掉。
     """
-    best: dict = {}
+    # 先按 flight_key 分组，再在组内按时长聚簇
+    groups: dict = {}
     free: List[FlightPrice] = []
     for p in prices:
         key = p.flight_key
         if not key:
             free.append(p)
             continue
-        cur = best.get(key)
-        if cur is None:
-            best[key] = p
-            continue
-        if p.price < cur.price:
-            best[key] = p
-        elif p.price == cur.price and _platform_rank(p.platform) < _platform_rank(cur.platform):
-            best[key] = p
-    return list(best.values()) + free
+        groups.setdefault(key, []).append(p)
+
+    best: List[FlightPrice] = []
+    for key, lst in groups.items():
+        for cluster in _split_by_duration(lst):
+            winner = cluster[0]
+            for p in cluster[1:]:
+                if p.price < winner.price:
+                    winner = p
+                elif p.price == winner.price and _platform_rank(p.platform) < _platform_rank(winner.platform):
+                    winner = p
+            best.append(winner)
+    return best + free
+
+
+# 时长差在这个范围内视为同一行程（各平台四舍五入/取整会差几分钟）
+_DURATION_TOLERANCE = 15
+
+
+def _split_by_duration(prices: List[FlightPrice]) -> List[List[FlightPrice]]:
+    """把一个航班号下的报价按时长聚成若干"行程"。
+
+    时长未知（0）的报价和谁都可能是同一行程，单独成簇后由价格决定；
+    时长已知的按时长差聚类，超过容差就认为是不同行程。
+    """
+    known = [p for p in prices if p.duration_minutes]
+    unknown = [p for p in prices if not p.duration_minutes]
+    if not known:
+        return [prices] if prices else []
+
+    known.sort(key=lambda p: p.duration_minutes)
+    clusters: List[List[FlightPrice]] = []
+    for p in known:
+        if clusters and p.duration_minutes - clusters[-1][-1].duration_minutes <= _DURATION_TOLERANCE:
+            clusters[-1].append(p)
+        else:
+            clusters.append([p])
+    if unknown:
+        # 时长未知的并入最小那簇，交给价格决定胜者
+        clusters[0].extend(unknown)
+    return clusters
 
 
 class Alerter:
@@ -239,7 +277,7 @@ class Alerter:
             if p.airline or p.flight_no:
                 parts.append(f"{p.airline}{p.flight_no}".strip())
             if p.depart_time and p.arrive_time:
-                parts.append(f"{p.depart_time}→{p.arrive_time}")
+                parts.append(f"{p.depart_time}→{p.arrive_time}{self._day_suffix(p)}")
             if p.duration_minutes:
                 parts.append(self._fmt_duration(p.duration_minutes))
             parts.append("直飞" if p.stops == 0 else f"经停{p.stops}次")
@@ -249,6 +287,23 @@ class Alerter:
         view_url = self._build_view_url(route, date, best.platform)
         desp += f"\n[👉 在 {PLATFORM_NAMES.get(best.platform, best.platform)} 查看详情]({view_url})\n"
         return self.notifier.send(title, desp)
+
+    @staticmethod
+    def _day_suffix(p) -> str:
+        """起飞到到达跨天时补 +1/+2，避免 21:15→09:25 看着像只有几小时。"""
+        try:
+            dh, dm = (int(x) for x in p.depart_time.split(":"))
+            ah, am = (int(x) for x in p.arrive_time.split(":"))
+        except Exception:
+            return ""
+        diff = (ah * 60 + am) - (dh * 60 + dm)
+        if diff <= 0:
+            diff += 24 * 60
+        # 时长已知就按「起飞时刻 + 时长」算出真实天数，否则按到达早于起飞推断
+        days = (dh * 60 + dm + p.duration_minutes) // (24 * 60) if p.duration_minutes else 0
+        if not p.duration_minutes and diff >= 24 * 60:
+            days = diff // (24 * 60)
+        return f"+{days}天" if days else ""
 
     @staticmethod
     def _fmt_duration(minutes: int) -> str:

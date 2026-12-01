@@ -34,7 +34,7 @@ from typing import Any, List, Optional
 
 import httpx
 
-from core.models import FlightPrice, parse_duration, duration_from_times
+from core.models import FlightPrice, parse_duration, resolve_duration
 from .base import BaseCrawler
 
 UA = (
@@ -353,10 +353,9 @@ class FliggyCrawler(BaseCrawler):
                 stops = fi.get("transferCount")
                 if stops is None:
                     stops = fi.get("stopQuantity") or 0
-                duration = parse_duration(fi.get("duration"))
-                if not duration:
-                    duration = duration_from_times(
-                        cls._hm(fi.get("depTime")), cls._hm(fi.get("arrTime")))
+                duration = resolve_duration(
+                    cls._hm(fi.get("depTime")), cls._hm(fi.get("arrTime")),
+                    parse_duration(fi.get("duration")))
                 collected.append({
                     "airline": airline,
                     "flight_no": flight_no,

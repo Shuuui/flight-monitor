@@ -17,6 +17,7 @@ CITY_NAMES = {
     "SHE": "沈阳", "DLC": "大连", "FOC": "福州", "NNG": "南宁",
     "KWE": "贵阳", "LHW": "兰州", "URC": "乌鲁木齐", "TNA": "济南",
     "HFE": "合肥", "NGB": "宁波", "WNZ": "温州", "ZUH": "珠海",
+    "CGQ": "长春",
 }
 
 def city_name(code: str) -> str:

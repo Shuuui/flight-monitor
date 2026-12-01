@@ -24,7 +24,7 @@ from typing import List, Optional
 
 import httpx
 
-from core.models import FlightPrice, parse_duration, duration_from_times
+from core.models import (FlightPrice, parse_duration, resolve_duration)
 from .base import BaseCrawler
 
 
@@ -47,6 +47,8 @@ class QunarCrawler(BaseCrawler):
         "WUH": "武汉", "CSX": "长沙", "XMN": "厦门", "SYX": "三亚",
         "HAK": "海口", "LJG": "丽江", "DLU": "大理", "JHG": "西双版纳",
         "DIG": "香格里拉", "TCZ": "腾冲",
+        "FOC": "福州", "CGQ": "长春", "SHE": "沈阳", "HRB": "哈尔滨",
+        "TAO": "青岛", "DLC": "大连",
     }
 
     # 反自动化指纹脚本：让设备指纹与 iPhone UA 自洽，骗过 chloroFp 服务端校验
@@ -419,9 +421,8 @@ class QunarCrawler(BaseCrawler):
                 continue            # 同航班同起飞时刻只留首次（完整）那条
             arr_t = cls._pad_time(arr.group(1))
             cross_days = 1 if (cross and "+" in cross.group(1)) else 0
-            minutes = parse_duration(dur.group(1)) if dur else 0
-            if not minutes:
-                minutes = duration_from_times(dep_t, arr_t, cross_days)
+            minutes = resolve_duration(
+                dep_t, arr_t, parse_duration(dur.group(1)) if dur else 0, cross_days)
             sched[(flight_no, dep_t)] = {
                 "depart_time": dep_t,
                 "arrive_time": arr_t,
@@ -507,9 +508,8 @@ class QunarCrawler(BaseCrawler):
                         dep_t = bi.get("depTime") or ""
                         arr_t = bi.get("arrTime") or ""
                         cross_days = 1 if "+" in str(bi.get("crossDayDesc") or "") else 0
-                        minutes = parse_duration(bi.get("totalDuration"))
-                        if not minutes:
-                            minutes = duration_from_times(dep_t, arr_t, cross_days)
+                        minutes = resolve_duration(
+                            dep_t, arr_t, parse_duration(bi.get("totalDuration")), cross_days)
                         flights.append({
                             "price": float(pv),
                             "airline": airline,

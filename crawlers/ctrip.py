@@ -38,6 +38,8 @@ class CtripCrawler(BaseCrawler):
         "WUH": "武汉", "CSX": "长沙", "XMN": "厦门", "SYX": "三亚",
         "HAK": "海口", "LJG": "丽江", "DLU": "大理", "JHG": "西双版纳",
         "DIG": "香格里拉", "TCZ": "腾冲",
+        "FOC": "福州", "CGQ": "长春", "SHE": "沈阳", "HRB": "哈尔滨",
+        "TAO": "青岛", "DLC": "大连",
     }
 
     def login_url(self) -> str:
