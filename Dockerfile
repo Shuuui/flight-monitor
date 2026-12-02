@@ -23,6 +23,12 @@ ENV TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
+# 构建时代码版本，运行时会打到日志和 check_env 输出里。
+# 用来判断「镜像是不是旧的」——docker compose run 只运行镜像，不会自动重建，
+# 忘了 rebuild 就会出现「服务器上跑的还是没有新功能的旧代码」。
+ARG GIT_SHA=unknown
+ENV FLIGHT_MONITOR_SHA=${GIT_SHA}
+
 WORKDIR /app
 
 # 先单独装依赖，改代码时不用重跑这一层

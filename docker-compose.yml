@@ -21,6 +21,8 @@ services:
         PLAYWRIGHT_DOWNLOAD_HOST: ${PLAYWRIGHT_DOWNLOAD_HOST:-}
         BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+        # 代码版本戳，用来判断镜像是不是旧的；update.sh 会自动填
+        GIT_SHA: ${GIT_SHA:-unknown}
     image: flight-monitor:latest
     container_name: flight-monitor
     restart: "no"

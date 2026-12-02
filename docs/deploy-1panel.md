@@ -73,6 +73,17 @@ notifier:
 
 下面分别说两种建镜像的方式，计划任务在最后。
 
+> ⚠️ **最容易踩的坑：改了代码却没重建镜像。**
+> `docker compose run` 和 `docker run` **只运行现成镜像，不会自动重新构建**。
+> `git pull` 拉到新代码后，容器里跑的仍然是构建时的旧快照，表现就是
+> 「明明有这个文件/功能，容器里却说找不到」。所以每次更新代码后都要重建一次：
+>
+> ```bash
+> cd /opt/flight-monitor && ./update.sh     # 拉代码 + 重建 + 跑一轮验证
+> ```
+>
+> 验证镜像版本是否最新：`check_env.py` 会打印「镜像版本」，与 `git rev-parse --short HEAD` 对比。
+
 ## 方式一：1Panel「编排」建镜像（推荐）
 
 ### 先建 `.env`（这一步不做，一定会报 `open Dockerfile: no such file or directory`）
@@ -111,6 +122,7 @@ services:
         PLAYWRIGHT_DOWNLOAD_HOST: ${PLAYWRIGHT_DOWNLOAD_HOST:-}
         BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+        GIT_SHA: ${GIT_SHA:-unknown}
     image: flight-monitor:latest
     container_name: flight-monitor
     restart: "no"
@@ -143,8 +155,11 @@ services:
 ```bash
 cd /opt/flight-monitor
 docker build -t flight-monitor:latest . \
+  --build-arg GIT_SHA="$(git rev-parse --short HEAD)" \
   --build-arg PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
 ```
+
+> 如果镜像已经建过、只想更新代码，用 `./update.sh` 更省事（它会带上 `GIT_SHA`）。
 
 构建完手动跑一轮验证：
 
@@ -209,9 +224,15 @@ cd /opt/flight-monitor && docker compose run --rm flight-monitor >> logs/cron.lo
 # 配置对不对、能不能抓、能不能推（跑完会自己退出）
 cd /opt/flight-monitor && docker compose run --rm flight-monitor
 
+# 环境自检：出口 IP 有没有被风控
+cd /opt/flight-monitor && docker compose run --rm flight-monitor python scripts/check_env.py
+
 # 历史数据是否落盘
 ls -l /opt/flight-monitor/data/prices.db
 ```
+
+> `check_env.py` 会打印「镜像版本」。如果显示「未标注」，说明镜像是旧的
+> （在加版本戳之前构建的），跑一次 `./update.sh` 重建即可。
 
 日志同时落在宿主机 `/opt/flight-monitor/logs/monitor.log`。
 
@@ -250,6 +271,11 @@ docker compose run --rm flight-monitor python scripts/check_env.py
 
 ## 踩坑提醒
 
+- **`python: can't open file '/app/scripts/xxx.py': No such file or directory`**。
+  十有八九是**镜像太旧**，不是文件不存在：老镜像里没有后加的文件。
+  `docker compose run` 不会重新构建镜像，`git pull` 之后必须
+  `cd /opt/flight-monitor && ./update.sh`（或 `docker compose build`）重建。
+  确认镜像里到底有什么：`docker run --rm flight-monitor:latest ls scripts`。
 - **`headless` 一定要 `true`**。容器里没有 X server，设 `false` 会直接崩。
 - **`shm_size` 别省**。Chromium 默认 64MB 共享内存会随机崩，给到 1GB。
   用「创建容器」方式时容易漏掉这一项，日志里表现为浏览器启动后立刻退出。

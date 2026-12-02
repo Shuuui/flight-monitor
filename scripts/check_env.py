@@ -197,6 +197,8 @@ def main():
     print("=" * 62)
     print(f"配置文件   : {args.config}{'' if os.path.exists(args.config) else '（不存在）'}")
     print(f"出口代理   : {proxy or '未配置（直连）'}")
+    sha = os.environ.get("FLIGHT_MONITOR_SHA", "").strip()
+    print(f"镜像版本   : {sha or '未标注（镜像多半是旧的，代码更新后要重新 build）'}")
 
     ips = egress_ips(proxy)
     if ips:

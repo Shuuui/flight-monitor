@@ -99,6 +99,11 @@ cp config.example.yaml config.yaml     # 改 headless: true
 docker compose run --rm flight-monitor        # 手动跑一轮，看日志
 ```
 
+> ⚠️ **改完代码要重建镜像**。`docker compose run` 只运行现成镜像，不会自动构建；
+> `git pull` 之后不 rebuild，容器里跑的还是旧代码（典型表现：报
+> `can't open file '/app/scripts/xxx.py'`，其实文件是有的）。
+> 用 `./update.sh` 一步搞定：拉代码 + 重建 + 跑一轮验证。
+
 之后配 crontab 或 1Panel「计划任务」定时调用同一行即可：
 
 ```bash
@@ -250,7 +255,8 @@ flight-monitor/
 ├── config.example.yaml        # 配置模板
 ├── requirements.txt
 ├── Dockerfile                 # 容器镜像（含 Playwright Chromium）
-├── docker-compose.yml         # 常驻部署参考
+├── docker-compose.yml         # 容器部署（单次执行）
+├── update.sh                  # 服务器更新：拉代码 + 重建镜像 + 验证
 ├── crawlers/
 │   ├── base.py                # 爬虫基类（Playwright 启动、XHR 收集、重试）
 │   ├── fliggy.py              # 飞猪（httpx 逆向，MTOP listingsearch v2.2）

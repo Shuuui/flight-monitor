@@ -9,6 +9,7 @@ crontab 示例（每天 09:00 和 21:00 各跑一轮）：
     0 9,21 * * * cd /path/to/flight-monitor && /path/to/.venv/bin/python main.py >> logs/cron.log 2>&1
 """
 import argparse
+import os
 import sys
 from datetime import date as date_cls
 from pathlib import Path
@@ -146,6 +147,8 @@ def main():
 
     out = cfg.get("output", {})
     logger = setup_logger(out.get("log_path", "logs/monitor.log"))
+    logger.info("flight-monitor 启动（代码版本 %s）",
+                os.environ.get("FLIGHT_MONITOR_SHA") or "本地运行")
     storage = PriceStorage(out.get("db_path", "data/prices.db"))
     notifier = build_notifier(cfg.get("notifier"), logger)
     if notifier:
