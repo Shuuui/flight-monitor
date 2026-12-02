@@ -224,6 +224,7 @@ class QunarCrawler(BaseCrawler):
                 content=json.dumps(body, ensure_ascii=False, separators=(",", ":")),
                 cookies=cookies,
                 timeout=25,
+                proxy=self.http_proxy(),
             )
         except Exception as e:
             self.logger.warning("[qunar] httpx 请求异常: %s", e)

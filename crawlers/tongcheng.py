@@ -51,6 +51,9 @@ class TongchengCrawler(BaseCrawler):
         with self.browser() as ctx:
             page = self.new_page(ctx)
             for idx, date in enumerate(dates):
+                if self.is_blocked():
+                    self.logger.warning("[tongcheng] 本轮已被风控，跳过剩余日期")
+                    break
                 url = self.URL_TPL.format(
                     from_city=fc,
                     to_city=tc,
@@ -99,6 +102,8 @@ class TongchengCrawler(BaseCrawler):
                         else:
                             self.logger.warning("[tongcheng] %s 未解析到价格", date)
                             self._debug_snapshot(page, f"nopx_{date}")
+                            if self.looks_like_challenge(page):
+                                self.mark_blocked("页面出现人机验证/风控拦截（出口 IP 可能被限）")
                 except Exception as e:
                     self.logger.exception("[tongcheng] %s 抓取异常: %s", date, e)
                 if idx + 1 < len(dates):

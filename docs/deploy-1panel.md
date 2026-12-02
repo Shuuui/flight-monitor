@@ -217,6 +217,37 @@ ls -l /opt/flight-monitor/data/prices.db
 
 想看付费结果又不想等定时，直接手动执行计划任务里那段脚本即可。
 
+## 服务器上抓不到价格（重要）
+
+云服务器的机房 IP 经常被飞猪/去哪儿/同程一起判定成爬虫，表现是**三个平台全都 0 条记录**，
+日志里分别是：飞猪 `RGV587_ERROR`、去哪儿 `1999`、同程不下发列表 XHR。
+这跟代码、容器、部署都没关系，是出口 IP 被风控了。
+
+先跑自检确认（在宿主机上，容器外）：
+
+```bash
+cd /opt/flight-monitor
+docker compose run --rm flight-monitor python scripts/check_env.py
+```
+
+输出会给出当前出口公网 IP、每个平台的状态（`正常 / 风控 / 接口变更 / 网络不通`）和建议。
+两个平台同时显示「风控」，就基本可以坐实是 IP 问题。
+
+解决办法，从省事到费事：
+
+1. **等**：临时冷却一般十几分钟自行恢复。
+2. **降频**：计划任务别配密，一天 2 次足够。
+3. **配住宅代理（推荐）**：`/opt/flight-monitor/config.yaml` 里
+
+   ```yaml
+   crawler:
+     proxy: "http://user:pass@1.2.3.4:8080"   # 或 socks5://...（需装 httpx[socks]）
+   ```
+
+   改完重跑 `check_env.py`，确认「出口公网 IP」变成代理的 IP。
+   容器用的是宿主机网络出口，代理在容器里同样生效。
+4. **换弹性公网 IP**：云厂商控制台换一个，通常立刻解封，但可能再次被封。
+
 ## 踩坑提醒
 
 - **`headless` 一定要 `true`**。容器里没有 X server，设 `false` 会直接崩。
@@ -249,7 +280,7 @@ ls -l /opt/flight-monitor/data/prices.db
 - **`the input device is not a TTY`**。计划任务里 `docker run` / `docker compose run`
   不要带 `-it`。
 - **飞猪风控**。容器 IP 和家里 IP 是同一个出口，触发 RGV587 后整机冷却十几分钟。
-  计划任务别配太密，两次之间至少隔几小时。
+  计划任务别配太密，两次之间至少隔几小时。机房 IP 尤其容易被封，见上一节。
 - **数据持久化**。`data/`（SQLite）、`logs/`、`user_data/`（去哪儿 token 会话）
   必须挂出来，否则容器重建后历史价格和 token 全丢，去哪儿要重新跑一遍浏览器握手。
 - **不要把 `config.yaml` 提交到 git**。它已经在 `.gitignore` 里，token 别泄露。

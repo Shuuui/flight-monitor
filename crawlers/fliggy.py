@@ -186,6 +186,7 @@ class FliggyCrawler(BaseCrawler):
             },
             timeout=25,
             follow_redirects=True,
+            proxy=self.http_proxy(),
         )
 
     def _one_attempt(self, depart_code, arrive_code, depart_date,
@@ -274,6 +275,7 @@ class FliggyCrawler(BaseCrawler):
                 if blocked:
                     # RGV587/x5sec 为整 IP 冷却，本轮剩余日期不再继续请求
                     self.logger.warning("[fliggy] IP 级风控冷却中，终止本轮剩余日期抓取")
+                    self.mark_blocked("触发 MTOP 风控 (RGV587/x5sec)")
                     break
                 if raw is None:
                     self.logger.warning("[fliggy] %s 未拿到真实价格", date)

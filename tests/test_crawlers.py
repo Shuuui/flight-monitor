@@ -252,5 +252,48 @@ class TestTongchengCrawler(unittest.TestCase):
         self.assertEqual(flights[0]["stops"], 0)
 
 
+class TestProxyAndBlockState(unittest.TestCase):
+    def setUp(self):
+        self.logger = logging.getLogger("test_proxy")
+        self.logger.addHandler(logging.NullHandler())
+
+    def test_proxy_parsing(self):
+        c = BaseCrawler({"proxy": "http://u:p%40ss@host.example:3128"}, self.logger)
+        self.assertEqual(c.playwright_proxy, {
+            "server": "http://host.example:3128",
+            "username": "u",
+            "password": "p@ss",
+        })
+        self.assertEqual(c.http_proxy(), "http://u:p%40ss@host.example:3128")
+
+    def test_no_proxy_means_none(self):
+        c = BaseCrawler({}, self.logger)
+        self.assertIsNone(c.playwright_proxy)
+        self.assertIsNone(c.http_proxy())
+
+    def test_blocked_round_skips_remaining_dates(self):
+        crawler = FliggyCrawler(
+            {"delay_min": 0, "delay_max": 0, "rate_limit": False}, self.logger)
+        dates_called = []
+
+        def fake_hoop(fc, tc, date, client=None):
+            dates_called.append(date)
+            crawler.mark_blocked("模拟风控")
+            return None, [], True
+
+        with patch.object(crawler, "_hoop", side_effect=fake_hoop):
+            crawler.fetch("LZO", "BJS", ["2026-09-30", "2026-10-01", "2026-10-02"])
+
+        self.assertEqual(dates_called, ["2026-09-30"])
+        self.assertTrue(crawler.is_blocked())
+
+    def test_looks_like_challenge_detects_waf_page(self):
+        page = MagicMock()
+        page.content.return_value = "<html>请稍后再试 访问过于频繁</html>"
+        self.assertTrue(BaseCrawler.looks_like_challenge(page))
+        page.content.return_value = "<html><div>航班列表</div></html>"
+        self.assertFalse(BaseCrawler.looks_like_challenge(page))
+
+
 if __name__ == "__main__":
     unittest.main()

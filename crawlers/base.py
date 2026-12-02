@@ -35,6 +35,62 @@ class BaseCrawler:
         self.debug: bool = bool(config.get("debug", False))
         self.debug_dir: str = config.get("debug_dir", "debug")
         self.user_data_root: str = config.get("user_data_dir", "user_data")
+        # 本轮是否已被判定为风控；一旦命中就跳过剩余日期，别再白等
+        self._blocked_round: bool = False
+        # 出口代理，形如 http://user:pass@host:port 或 socks5://host:port
+        # 云服务器 IP 被平台风控时，挂一个住宅代理是唯一稳定的解法
+        self.proxy_url: str = str(config.get("proxy") or "").strip()
+
+    def mark_blocked(self, reason: str):
+        """标记本轮已被风控，后续日期直接跳过。"""
+        if not self._blocked_round:
+            self._blocked_round = True
+            self.logger.warning("[%s] %s —— 本轮剩余日期将跳过", self.name, reason)
+
+    def is_blocked(self) -> bool:
+        return self._blocked_round
+
+    @staticmethod
+    def looks_like_challenge(page) -> bool:
+        """页面是不是人机验证/风控拦截页（而不是正常列表页）。"""
+        try:
+            text = (page.content() or "")[:200000]
+        except Exception:
+            return False
+        markers = (
+            "captcha", "人机验证", "滑动验证", "安全验证", "验证码",
+            "访问过于频繁", "请稍后再试", "unusual traffic",
+            "rgv587", "x5sec", "aliyun_waf", "_waf_",
+        )
+        low = text.lower()
+        return any(m in low for m in markers)
+
+    @property
+    def playwright_proxy(self):
+        """把代理 URL 拆成 Playwright 需要的 {server, username, password}。"""
+        if not self.proxy_url:
+            return None
+        try:
+            from urllib.parse import urlsplit, unquote
+            u = urlsplit(self.proxy_url)
+            if not u.hostname:
+                return None
+            scheme = u.scheme or "http"
+            server = f"{scheme}://{u.hostname}"
+            if u.port:
+                server += f":{u.port}"
+            proxy = {"server": server}
+            if u.username:
+                proxy["username"] = unquote(u.username)
+            if u.password:
+                proxy["password"] = unquote(u.password)
+            return proxy
+        except Exception:
+            return None
+
+    def http_proxy(self):
+        """httpx 用的代理参数；没配代理时返回 None。"""
+        return self.proxy_url or None
 
     # ---------- 浏览器 ----------
     @property
@@ -68,6 +124,7 @@ class BaseCrawler:
                 timezone_id="Asia/Shanghai",
                 is_mobile=self.use_mobile,
                 has_touch=self.use_mobile,
+                proxy=self.playwright_proxy,
                 args=[
                     "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",

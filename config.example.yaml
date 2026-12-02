@@ -58,6 +58,13 @@ crawler:
   debug: true                  # 解析失败时保存截图+HTML 到 debug_dir
   debug_dir: debug
   user_data_dir: user_data     # 持久化会话目录（各平台独立子目录）
+  # 出口代理（可选）。云服务器的机房 IP 经常被飞猪/去哪儿直接风控
+  # （日志里表现为飞猪 RGV587、去哪儿 1999），此时挂一个住宅代理最有效。
+  # 支持 http:// 和 socks5://（socks5 需 pip install "httpx[socks]"）：
+  #   proxy: "http://user:pass@1.2.3.4:8080"
+  #   proxy: "socks5://1.2.3.4:1080"
+  # 配好后用 python3 scripts/check_env.py 看出口 IP 是否变了、是否还风控。
+  proxy: ""
 
 # 日志 / 存储
 output:

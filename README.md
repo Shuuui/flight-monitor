@@ -199,6 +199,37 @@ notifier:
 
 其他可调项见 `config.example.yaml`，包括 `crawler.delay_min` / `delay_max`（请求间隔）、`output.db_path` / `log_path`。
 
+## 抓不到价格？先跑自检
+
+服务器上跑出「全是 0 条记录」时，先分清是**代码问题**还是**出口 IP 被风控**：
+
+```bash
+python3 scripts/check_env.py           # 用 config.yaml
+python3 scripts/check_env.py -c other.yaml
+```
+
+它会报告当前出口公网 IP，并对每个平台发一次极轻量的探测（不会加深冷却），输出
+`正常 / 风控 / 接口变更 / 网络不通`，并给出对应处理建议。
+
+**最常见的场景：云服务器机房 IP 被风控。** 飞猪返回 `RGV587_ERROR`、去哪儿返回
+`1999`、同程干脆不下发列表 XHR —— 三个平台同时抓不到，基本就是这个原因，换 UA、
+换指纹、改代码都没用。几条路，从省事到费事：
+
+1. **等**：临时冷却一般十几分钟到几小时自行恢复。
+2. **降频**：`schedule.times` 拉开到一天 2 次，别用 `interval_minutes: 90` 那种跑法。
+3. **挂代理**（最稳）：`config.yaml` 里填 `crawler.proxy`，住宅代理基本能绕过：
+
+   ```yaml
+   crawler:
+     proxy: "http://user:pass@1.2.3.4:8080"
+     # 或 socks5://1.2.3.4:1080（需 pip install "httpx[socks]"）
+   ```
+
+   填完再跑一次 `python3 scripts/check_env.py`，看「出口公网 IP」是不是已经变了。
+4. **换 IP**：云厂商的弹性公网 IP 换一个通常立刻解封，但可能过阵子再被封。
+
+命中风控后代码会标记本轮 `blocked`，**直接跳过剩余日期**，不会反复重试把封禁时间拉长。
+
 ### 常用城市三字码
 
 | 城市 | 代码 | 城市 | 代码 | 城市 | 代码 |
@@ -236,6 +267,7 @@ flight-monitor/
 │   └── logger.py              # 日志（控制台 + 滚动文件）
 ├── scripts/
 │   ├── build_config.py        # Actions 参数 → config.yaml
+│   ├── check_env.py           # 环境自检：出口 IP / 风控 / 接口变更
 │   ├── export_results.py      # SQLite → latest.json
 │   └── render_report.py       # latest.json → report.html
 ├── .github/workflows/
@@ -258,6 +290,8 @@ flight-monitor/
 - 飞猪请求过密会触发风控（`RGV587_ERROR` / `x5secdata`），触发后是**整 IP 冷却**，
   换 UA、换指纹都没用，得等十几分钟。代码里限制 3 次/60 秒，命中后直接跳过本轮。
   一个航线配多个日期时要注意这个上限。
+- 机房 IP（阿里云/腾讯云等）比住宅 IP 更容易被这三个平台同时风控。服务器上长期跑
+  建议配 `crawler.proxy` 住宅代理，先用 `python3 scripts/check_env.py` 确认是 IP 问题。
 - **去哪儿**的接口需要一个浏览器 token，第一次跑会启动浏览器抓一次存到
   `user_data/qunar/token.json`（代码里保守按 20 小时算过期，过期后自动重新抓）。
 - **途牛已不可用**：`/wzt/flight/v1/listFlight` 现在对所有请求（包括真实浏览器会话）
